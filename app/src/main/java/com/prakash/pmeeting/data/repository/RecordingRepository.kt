@@ -27,6 +27,7 @@ import com.prakash.pmeeting.data.model.RecordingSource
 import com.prakash.pmeeting.data.model.StorageKind
 import com.prakash.pmeeting.data.model.Transcription
 import com.prakash.pmeeting.data.model.TranscriptionSegment
+import com.prakash.pmeeting.util.FileNaming
 import com.prakash.pmeeting.util.Formats
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -547,7 +548,7 @@ class RecordingRepository(
             // original picked file is never touched.
             var copied: File? = null
             try {
-                copied = copyIntoAppStorage(uri, originalMimeType)
+                copied = copyIntoAppStorage(uri, originalMimeType, originalDisplayName)
                 val duration = probeDuration(copied)
                 val entity = com.prakash.pmeeting.data.local.RecordingEntity(
                     title = title,
@@ -584,20 +585,31 @@ class RecordingRepository(
         }
     }
 
-    /** Copies a picked URI into app storage; the original is preserved. */
-    private fun copyIntoAppStorage(uri: Uri, knownMime: String?): File {
+    /**
+     * Copies a picked/shared URI into app storage; the original is preserved.
+     * The copy keeps the provider's filename when available so shared files
+     * are recognizable in the app's private directory too.
+     */
+    private fun copyIntoAppStorage(uri: Uri, knownMime: String?, displayName: String?): File {
         val mime = knownMime ?: context.contentResolver.getType(uri)
         val mediaType = if (mime?.startsWith("video/") == true) MediaType.VIDEO else MediaType.AUDIO
         val directory = mediaDir(mediaType)
-        val target = uniqueFileIn(directory, suggestedName(null, mime))
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            target.outputStream().use { output -> input.copyTo(output) }
-        } ?: throw IllegalStateException("The selected file could not be opened.")
+        val target = uniqueFileIn(directory, suggestedName(displayName, mime))
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            } ?: throw IllegalStateException("The selected file could not be opened.")
+        } catch (t: Throwable) {
+            // Never leave a half-written file behind when the copy fails.
+            runCatching { target.delete() }
+            throw t
+        }
         return target
     }
 
     private fun suggestedName(displayName: String?, mime: String?): String {
-        val base = displayName?.takeIf { it.isNotBlank() } ?: "PM_IMPORT_${Formats.fileNameTimestamp()}"
+        val base = displayName?.takeIf { it.isNotBlank() }?.let(FileNaming::safeFileName)
+            ?: "PM_IMPORT_${Formats.fileNameTimestamp()}"
         return if (base.contains('.')) base else {
             val ext = mime?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
             if (ext != null) "$base.$ext" else base

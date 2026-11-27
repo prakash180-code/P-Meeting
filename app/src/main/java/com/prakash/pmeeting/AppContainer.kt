@@ -15,14 +15,22 @@ import com.prakash.pmeeting.data.local.TranscriptionSegmentDao
 import com.prakash.pmeeting.data.repository.RecordingRepository
 import com.prakash.pmeeting.minutes.MinutesService
 import com.prakash.pmeeting.minutes.MinutesServiceImpl
+import com.prakash.pmeeting.sharing.SharedImportManager
 import com.prakash.pmeeting.transcription.ModelManager
 import com.prakash.pmeeting.transcription.TranscriptionLanguageStore
 import com.prakash.pmeeting.transcription.TranscriptionService
 import com.prakash.pmeeting.transcription.TranscriptionServiceImpl
 import com.prakash.pmeeting.transcription.WhisperEngine
 import com.prakash.pmeeting.ui.theme.ThemePreference
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 
-class AppContainer(application: Application) {
+class AppContainer(
+    application: Application,
+    /** Process-wide scope used by work that must outlive activity recreation. */
+    private val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+) {
 
     private val database: PMeetingDatabase =
         Room.databaseBuilder(application, PMeetingDatabase::class.java, PMeetingDatabase.DATABASE_NAME)
@@ -66,6 +74,14 @@ class AppContainer(application: Application) {
     /** Minutes service with rule-based extraction from transcription text. */
     val minutesService: MinutesService =
         MinutesServiceImpl(recordingRepository)
+
+    /**
+     * Imports files delivered through the Android Sharesheet. Kept in the
+     * container so an in-flight import survives the share screen being
+     * recreated or dismissed.
+     */
+    val sharedImportManager: SharedImportManager =
+        SharedImportManager(application.applicationContext, recordingRepository, appScope)
 
     /** Phase 2 hook: action-item extraction service. Stubbed in Phase 1. */
     val actionItemService: ActionItemService =

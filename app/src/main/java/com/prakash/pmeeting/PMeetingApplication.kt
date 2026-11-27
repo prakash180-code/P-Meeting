@@ -28,7 +28,7 @@ class PMeetingApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        container = AppContainer(this)
+        container = AppContainer(this, applicationScope)
         TranscriptionNotifications.ensureChannel(this)
 
         // Resume jobs that were queued/interrupted when the process died, and

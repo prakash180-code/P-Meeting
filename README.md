@@ -96,6 +96,31 @@ or telemetry code anywhere in the project.
   waiting-for-model states keep the previous successful content. Transcript
   and segment writes are transactional.
 
+### Sharing into P-Meeting (Sharesheet)
+
+- P-Meeting registers for `ACTION_SEND` and `ACTION_SEND_MULTIPLE` with
+  `audio/*`, `video/*` and `application/octet-stream`, so it appears in the
+  Android Sharesheet from file managers, galleries, audio players and video
+  apps. No storage permission is required: the shared files are read through
+  the temporary URI grant the sender provides.
+- Files are read from `EXTRA_STREAM` and `ClipData` (single and multiple),
+  without assuming a filesystem path. Duplicate URIs in one delivery are
+  collapsed, and an identical delivery repeated within 20 seconds is ignored
+  so activity recreation cannot import the same share twice.
+- The real tracks are verified with `MediaExtractor`, so a provider may omit
+  the filename/MIME type or send `application/octet-stream` and still import a
+  supported audio/video file. Unreadable or unsupported files are reported per
+  file without cancelling the others.
+- Every successful share is copied into app-managed storage (the grant is
+  temporary and the source may disappear); the original is left untouched.
+  The share screen shows each filename with waiting/importing/imported/failed
+  status, then links to the meeting library. Recording never starts
+  automatically.
+- Transcription is queued through the same unique-work path as a normal
+  import, using the language currently selected in Settings. A missing model
+  produces the usual *waiting for model* badge, and the existing retry
+  behaviour applies.
+
 ### Visual design
 
 - **App wallpapers** — two 1440 × 2560 portraits share one visual language
@@ -122,7 +147,8 @@ or telemetry code anywhere in the project.
 - Kotlin, Jetpack Compose, Material 3
 - Room (metadata only; media lives outside the DB)
 - CameraX (`camera-video`), platform `MediaRecorder` / `MediaPlayer`
-- Storage Access Framework for imports
+- Storage Access Framework for imports; Sharesheet intents for files shared
+  from other apps
 - WorkManager (transcription runs as a unique foreground job per recording)
 - whisper.cpp + ggml via CMake/NDK (arm64-v8a only)
 - ViewModel + coroutines/Flow throughout
@@ -142,9 +168,11 @@ com.prakash.pmeeting
 ├─ minutes       rule-based minutes generation
 ├─ actionitem    action-item service
 ├─ permissions   runtime permission helpers
-├─ ui            Compose screens (home / audio / video / detail / transcript /
-│                minutes / action items / email draft / settings), theme
-│                (including the app wallpaper), shared dialogs/components,
+├─ sharing       Sharesheet intent parsing, duplicate guard, per-file import
+│                manager (copies into app storage and queues transcription)
+├─ ui            Compose screens (home / audio / video / share import / detail /
+│                transcript / minutes / action items / email draft / settings),
+│                theme (including the app wallpaper), shared dialogs/components,
 │                navigation
 └─ util          formatting helpers
 ```
@@ -218,7 +246,8 @@ silently wiping the user's library.
   the screen off.
 
 All are declared in the manifest and requested at runtime only. No storage
-permission is used (app-private storage + SAF). `INTERNET` is also declared,
+permission is used (app-private storage + SAF, plus temporary read grants for
+Sharesheet imports). `INTERNET` is also declared,
 solely for the optional model download; recording, playback and transcription
 never use the network. `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MICROPHONE`
 and `FOREGROUND_SERVICE_CAMERA` keep an active take legitimate in the
@@ -238,6 +267,10 @@ worker.
 - Codec coverage for imported files depends on the device's decoders.
 - Import links can break if the user moves/deletes the source file; the app
   shows a playback error for those entries.
+- Sharesheet files are copied immediately because the sender's URI grant is
+  temporary; very large recordings therefore take as long as the copy. A
+  provider that exposes no readable audio/video stream cannot be imported and
+  is reported on the share screen instead of being added to the library.
 - Transcription is limited to the arm64-v8a native build and to the model the
   user downloads; no diarization (speaker labels) or punctuation recovery.
 - Automatic transcription uses a foreground WorkManager worker. Android can
