@@ -195,6 +195,9 @@ class DetailViewModel(
             stopPolling()
             TranscriptionWorker.cancel(getApplication(), recordingId)
             val fileDeleted = repository.delete(recording)
+            // Drop the cached waveform so a deleted recording does not leave a
+            // stale cache file behind.
+            (getApplication() as PMeetingApplication).container.waveformCache.delete(recordingId)
             _events.tryEmit(
                 if (fileDeleted) DetailEvent.Deleted
                 else DetailEvent.DeleteFileCleanupFailed

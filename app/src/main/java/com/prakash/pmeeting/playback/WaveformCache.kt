@@ -59,6 +59,12 @@ class WaveformCache(context: Context) {
         }
     }
 
+    /** Removes the cached waveform for [recordingId], if any. Called when a
+     *  recording is deleted so stale cache files do not accumulate. */
+    fun delete(recordingId: Long) {
+        runCatching { fileFor(recordingId).delete() }
+    }
+
     private companion object {
         const val MAGIC = 0x50574146 // "PWAF"
         const val VERSION = 1

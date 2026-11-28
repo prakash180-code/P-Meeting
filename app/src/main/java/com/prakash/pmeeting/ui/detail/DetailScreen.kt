@@ -399,17 +399,47 @@ fun DetailScreen(
                 val duration = playerState.durationMs.coerceAtLeast(current.durationMs)
                 val position = playerState.positionMs.coerceIn(0L, duration.coerceAtLeast(1L))
                 val progress = if (duration > 0L) position.toFloat() / duration.toFloat() else 0f
-                PlaybackWaveform(
-                    peaks = waveform,
-                    progress = progress,
-                    isPlaying = playerState.isPlaying,
-                    onSeekFraction = { fraction ->
-                        viewModel.seekTo((fraction * duration).toLong())
-                    },
+                // Live capture only has data while audio is actually playing.
+                val showLive = playerState.isPlaying || playerState.audioWaveform.isNotEmpty()
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 8.dp)
-                )
+                ) {
+                    // Seekable timeline built from the decoded recording file.
+                    Text(
+                        text = "Recording timeline",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    )
+                    PlaybackWaveform(
+                        peaks = waveform,
+                        progress = progress,
+                        isPlaying = playerState.isPlaying,
+                        onSeekFraction = { fraction ->
+                            viewModel.seekTo((fraction * duration).toLong())
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp)
+                    )
+                    // Live visualization of the sound being played right now.
+                    if (showLive) {
+                        Text(
+                            text = "Live playback",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(bottom = 4.dp)
+                        )
+                        LivePlaybackWaveform(
+                            levels = playerState.audioWaveform,
+                            level = playerState.audioLevel,
+                            isPlaying = playerState.isPlaying,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
             }
 
             PlaybackControls(
@@ -1012,6 +1042,71 @@ private fun PlaybackWaveform(
             topLeft = Offset(px - 1.5.dp.toPx(), 0f),
             size = Size(3.dp.toPx(), size.height)
         )
+    }
+}
+
+/**
+ * Live playback visualization drawn from the audio currently being rendered by
+ * the player. Bars are centered on the silence baseline and rise/fall with the
+ * per-band levels captured from the playback audio signal. When capture is
+ * unavailable or the audio is silent the bars stay flat at the baseline, which
+ * is the graceful fallback: playback itself is unaffected.
+ */
+@Composable
+private fun LivePlaybackWaveform(
+    levels: List<Float>,
+    level: Int,
+    isPlaying: Boolean,
+    modifier: Modifier = Modifier
+) {
+    // Distinct from the cyan/blue seekable timeline so the two visualizations
+    // cannot be confused.
+    val liveColor = Color(0xFF00C853)
+    val axisColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.30f)
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(64.dp)
+        ) {
+            val centerY = size.height / 2f
+            val maxHalf = centerY - 3.dp.toPx()
+            drawLine(
+                color = axisColor,
+                start = Offset(0f, centerY),
+                end = Offset(size.width, centerY),
+                strokeWidth = 1.dp.toPx()
+            )
+            val n = levels.size
+            if (n == 0 || !isPlaying) return@Canvas
+            val step = size.width / n
+            val barW = (step * 0.7f).coerceAtLeast(1f)
+            for (i in levels.indices) {
+                val raw = levels[i].coerceIn(0f, 1f)
+                val half = (raw * maxHalf).coerceAtLeast(0f)
+                drawRoundRect(
+                    color = liveColor.copy(alpha = 0.9f),
+                    topLeft = Offset(
+                        i * step + (step - barW) / 2f,
+                        centerY - half
+                    ),
+                    size = Size(barW, half * 2f),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(1.dp.toPx())
+                )
+            }
+            // Overall level marker at the right edge.
+            val overall = (level.coerceIn(0, 32767).toFloat() / 32767f)
+            if (overall > 0.01f) {
+                val h = (overall * maxHalf).coerceAtLeast(1.dp.toPx())
+                drawRoundRect(
+                    color = liveColor.copy(alpha = 0.5f),
+                    topLeft = Offset(size.width - 4.dp.toPx(), centerY - h),
+                    size = Size(3.dp.toPx(), h * 2f),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(1.dp.toPx())
+                )
+            }
+        }
     }
 }
 

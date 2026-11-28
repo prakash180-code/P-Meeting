@@ -109,9 +109,12 @@ class MediaPlayback(private val context: Context) {
                 return
             }
             _state.update { it.copy(isPlaying = playing) }
-            // Playback visualization is drawn from the file's precomputed
-            // waveform, so no live Visualizer capture runs while playing.
-            if (!playing) {
+            // Live capture runs only while audio is actually being played back, so
+            // the visualization reflects the live sound rather than the
+            // precomputed seekable timeline.
+            if (playing) {
+                startVisualizer(current)
+            } else {
                 stopVisualizer()
             }
             return
@@ -140,6 +143,9 @@ class MediaPlayback(private val context: Context) {
                     0f
                 }
                 runCatching { prepared.start() }
+                // Start live audio capture so the playback visualization
+                // reflects the sound being played right now.
+                startVisualizer(prepared)
                 _state.update {
                     it.copy(
                         isPrepared = true,

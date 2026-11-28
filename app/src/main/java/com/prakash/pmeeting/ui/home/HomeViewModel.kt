@@ -270,6 +270,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
     fun delete(recording: Recording) {
         viewModelScope.launch {
             val fileDeleted = repository.delete(recording)
+            // Drop the cached waveform so a deleted recording does not leave a
+            // stale cache file behind.
+            (getApplication() as PMeetingApplication).container.waveformCache.delete(recording.id)
             if (!fileDeleted) {
                 _events.tryEmit(
                     HomeEvent.Message("Entry removed, but its file could not be deleted.")
