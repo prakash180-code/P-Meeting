@@ -9,23 +9,30 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -35,6 +42,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Forward10
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Language
@@ -73,11 +81,24 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import kotlin.math.roundToInt
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -95,6 +116,7 @@ import com.prakash.pmeeting.data.model.TranscriptionStatus
 import com.prakash.pmeeting.playback.PlayerState
 import com.prakash.pmeeting.transcription.TranscriptionLanguage
 import com.prakash.pmeeting.ui.components.ConfirmDialog
+import com.prakash.pmeeting.ui.components.PrakashWatermark
 import com.prakash.pmeeting.ui.components.TitleEditorDialog
 import com.prakash.pmeeting.ui.components.recordingSubtitle
 import com.prakash.pmeeting.ui.components.RecordingTypeIcon
@@ -124,6 +146,7 @@ fun DetailScreen(
     val activity = remember(context) { context.findActivity() }
     val recording by viewModel.recording.collectAsStateWithLifecycle()
     val playerState by viewModel.playerState.collectAsStateWithLifecycle()
+    val waveform by viewModel.waveform.collectAsStateWithLifecycle()
     val transcription by viewModel.transcription.collectAsStateWithLifecycle()
     val transcribing by viewModel.isTranscribing.collectAsStateWithLifecycle()
     val isGeneratingMinutes by viewModel.isGeneratingMinutes.collectAsStateWithLifecycle()
@@ -373,7 +396,20 @@ fun DetailScreen(
                     }
                 }
             } else {
-                AudioArtwork(current)
+                val duration = playerState.durationMs.coerceAtLeast(current.durationMs)
+                val position = playerState.positionMs.coerceIn(0L, duration.coerceAtLeast(1L))
+                val progress = if (duration > 0L) position.toFloat() / duration.toFloat() else 0f
+                PlaybackWaveform(
+                    peaks = waveform,
+                    progress = progress,
+                    isPlaying = playerState.isPlaying,
+                    onSeekFraction = { fraction ->
+                        viewModel.seekTo((fraction * duration).toLong())
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                )
             }
 
             PlaybackControls(
@@ -387,10 +423,14 @@ fun DetailScreen(
                 } else {
                     null
                 },
-                modifier = Modifier.padding(16.dp)
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                showSlider = current.mediaType == MediaType.VIDEO,
+                volume = playerState.volume,
+                onVolume = viewModel::setVolume,
+                showWatermark = current.mediaType == MediaType.AUDIO
             )
 
-            MetadataList(recording = current, modifier = Modifier.padding(horizontal = 16.dp))
+            MetadataList(recording = current, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
 
             if (transcribing) {
                 Row(
@@ -915,17 +955,62 @@ private fun FullScreenVideo(
 }
 
 @Composable
-private fun AudioArtwork(recording: Recording) {
-    Box(
-        modifier = Modifier
+private fun PlaybackWaveform(
+    peaks: FloatArray,
+    progress: Float,
+    isPlaying: Boolean,
+    onSeekFraction: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    // Cyan -> blue for the played portion, muted grey/blue for the rest.
+    val playedStart = Color(0xFF00E5FF)
+    val playedEnd = Color(0xFF2979FF)
+    val unplayed = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+    val playheadColor = MaterialTheme.colorScheme.primary
+    val cornerPx = 1.dp
+
+    Canvas(
+        modifier = modifier
             .fillMaxWidth()
-            .aspectRatio(4f / 3f)
-            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.18f)),
-        contentAlignment = Alignment.Center
+            .height(56.dp)
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    onSeekFraction((offset.x / size.width).coerceIn(0f, 1f))
+                }
+            }
+            .pointerInput(Unit) {
+                detectDragGestures { change, _ ->
+                    change.consume()
+                    onSeekFraction((change.position.x / size.width).coerceIn(0f, 1f))
+                }
+            }
     ) {
-        RecordingTypeIcon(
-            mediaType = recording.mediaType,
-            modifier = Modifier.size(96.dp)
+        val n = peaks.size
+        if (n == 0) return@Canvas
+        val step = size.width / n
+        val barW = (step * 0.7f).coerceAtLeast(1f)
+        val clamped = progress.coerceIn(0f, 1f)
+        val playedBars = (clamped * n).roundToInt()
+        for (i in 0 until n) {
+            val h = (peaks[i] * size.height).coerceAtLeast(2.dp.toPx())
+            val color = if (i < playedBars) {
+                lerp(playedStart, playedEnd, i.toFloat() / n)
+            } else {
+                unplayed
+            }
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(i * step, size.height - h),
+                size = Size(barW, h),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(cornerPx.toPx())
+            )
+        }
+        // Draggable-looking playhead line at the current position.
+        val px = clamped * size.width
+        drawRect(
+            color = playheadColor,
+            topLeft = Offset(px - 1.5.dp.toPx(), 0f),
+            size = Size(3.dp.toPx(), size.height)
         )
     }
 }
@@ -938,17 +1023,27 @@ private fun PlaybackControls(
     onSeek: (Long) -> Unit,
     onSeekBy: (Long) -> Unit,
     onToggleFullScreen: (() -> Unit)?,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    showSlider: Boolean = true,
+    volume: Float = 1f,
+    onVolume: (Float) -> Unit = {},
+    showWatermark: Boolean = false
 ) {
-    Column(modifier = modifier.fillMaxWidth()) {
+    Column(modifier = modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        if (showWatermark) {
+            PrakashWatermark()
+        }
         val duration = playerState.durationMs.coerceAtLeast(recording.durationMs)
         val position = playerState.positionMs.coerceIn(0L, duration.coerceAtLeast(1L))
-        Slider(
-            value = position.toFloat(),
-            onValueChange = { onSeek(it.toLong()) },
-            valueRange = 0f..(if (duration > 0L) duration.toFloat() else 1f),
-            enabled = playerState.isPrepared && duration > 0L
-        )
+        if (showSlider) {
+            Slider(
+                value = position.toFloat(),
+                onValueChange = { onSeek(it.toLong()) },
+                valueRange = 0f..(if (duration > 0L) duration.toFloat() else 1f),
+                enabled = playerState.isPrepared && duration > 0L,
+                modifier = Modifier.padding(bottom = 4.dp)
+            )
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
@@ -966,12 +1061,12 @@ private fun PlaybackControls(
         }
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.fillMaxWidth()
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
         ) {
             FilledIconButton(
                 onClick = onToggle,
                 enabled = playerState.error == null,
-                modifier = Modifier.size(56.dp)
+                modifier = Modifier.size(48.dp)
             ) {
                 Icon(
                     imageVector = if (playerState.isPlaying) {
@@ -980,7 +1075,7 @@ private fun PlaybackControls(
                         Icons.Filled.PlayArrow
                     },
                     contentDescription = if (playerState.isPlaying) "Pause" else "Play",
-                    modifier = Modifier.size(28.dp)
+                    modifier = Modifier.size(24.dp)
                 )
             }
             Row(
@@ -994,7 +1089,8 @@ private fun PlaybackControls(
                 ) {
                     Icon(
                         Icons.Filled.Replay10,
-                        contentDescription = "Back 10 seconds"
+                        contentDescription = "Back 10 seconds",
+                        modifier = Modifier.size(20.dp)
                     )
                 }
                 IconButton(
@@ -1003,7 +1099,8 @@ private fun PlaybackControls(
                 ) {
                     Icon(
                         Icons.Filled.Forward10,
-                        contentDescription = "Forward 10 seconds"
+                        contentDescription = "Forward 10 seconds",
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
@@ -1011,51 +1108,85 @@ private fun PlaybackControls(
                 IconButton(onClick = onToggleFullScreen) {
                     Icon(
                         Icons.Filled.Fullscreen,
-                        contentDescription = "Full screen"
+                        contentDescription = "Full screen",
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
+        }
+        // Compact volume control (media stream), works for audio and video.
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().padding(top = 2.dp)
+        ) {
+            Icon(
+                Icons.Filled.VolumeUp,
+                contentDescription = "Volume",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp)
+            )
+            Slider(
+                value = volume,
+                onValueChange = onVolume,
+                valueRange = 0f..1f,
+                modifier = Modifier.weight(1f)
+            )
         }
     }
 }
 
 @Composable
 private fun MetadataList(recording: Recording, modifier: Modifier = Modifier) {
-    val rows = listOf(
-        "Recorded on" to Formats.formatDate(recording.createdAt),
-        "Duration" to Formats.formatDuration(recording.durationMs),
-        "Type" to when (recording.mediaType) {
-            MediaType.AUDIO -> "Audio"
-            MediaType.VIDEO -> "Video"
-        },
-        "Origin" to when (recording.source) {
-            com.prakash.pmeeting.data.model.RecordingSource.RECORDED -> "Recorded in P-Meeting"
-            com.prakash.pmeeting.data.model.RecordingSource.IMPORTED -> "Imported"
-        },
-        "Storage" to when (recording.storageKind) {
-            StorageKind.INTERNAL_FILE -> "App storage (private to this app)"
-            StorageKind.EXTERNAL_URI ->
-                "Linked file from the device; original stays in place"
-        },
-        "File size" to if (recording.sizeBytes > 0L) Formats.formatFileSize(recording.sizeBytes) else "Unknown",
-        "Format" to recording.mimeType.ifBlank { "Unknown" }
-    )
+    // For audio files, show only essential metadata; for video, show all
+    val rows = if (recording.mediaType == MediaType.AUDIO) {
+        listOf(
+            "Recorded on" to Formats.formatDate(recording.createdAt),
+            "Duration" to Formats.formatDuration(recording.durationMs),
+            "Origin" to when (recording.source) {
+                com.prakash.pmeeting.data.model.RecordingSource.RECORDED -> "Recorded in P-Meeting"
+                com.prakash.pmeeting.data.model.RecordingSource.IMPORTED -> "Imported"
+            },
+            "Storage" to when (recording.storageKind) {
+                StorageKind.INTERNAL_FILE -> "App storage (private)"
+                StorageKind.EXTERNAL_URI -> "Linked file (original stays in place)"
+            },
+            "File size" to if (recording.sizeBytes > 0L) Formats.formatFileSize(recording.sizeBytes) else "Unknown",
+            "Format" to recording.mimeType.ifBlank { "Unknown" }
+        )
+    } else {
+        listOf(
+            "Recorded on" to Formats.formatDate(recording.createdAt),
+            "Duration" to Formats.formatDuration(recording.durationMs),
+            "Type" to "Video",
+            "Origin" to when (recording.source) {
+                com.prakash.pmeeting.data.model.RecordingSource.RECORDED -> "Recorded in P-Meeting"
+                com.prakash.pmeeting.data.model.RecordingSource.IMPORTED -> "Imported"
+            },
+            "Storage" to when (recording.storageKind) {
+                StorageKind.INTERNAL_FILE -> "App storage (private to this app)"
+                StorageKind.EXTERNAL_URI ->
+                    "Linked file from the device; original stays in place"
+            },
+            "File size" to if (recording.sizeBytes > 0L) Formats.formatFileSize(recording.sizeBytes) else "Unknown",
+            "Format" to recording.mimeType.ifBlank { "Unknown" }
+        )
+    }
     Column(modifier = modifier.fillMaxWidth()) {
         rows.forEach { (label, value) ->
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 6.dp),
+                    .padding(vertical = 4.dp),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Text(
                     text = label,
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
                     text = value,
-                    style = MaterialTheme.typography.bodyMedium
+                    style = MaterialTheme.typography.bodySmall
                 )
             }
         }

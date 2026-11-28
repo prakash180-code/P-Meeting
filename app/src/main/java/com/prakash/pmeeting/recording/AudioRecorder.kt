@@ -92,6 +92,16 @@ class AudioRecorder(private val context: Context) {
         runCatching { file?.delete() }
     }
 
+    /**
+     * Returns the current microphone amplitude (0..32767) while recording.
+     * Returns 0 when not recording or on error. This can be called periodically
+     * to drive a live audio visualization.
+     */
+    fun getCurrentAmplitude(): Int {
+        val current = recorder ?: return 0
+        return runCatching { current.maxAmplitude }.getOrDefault(0)
+    }
+
     private fun newRecorder(): MediaRecorder =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context)
         else @Suppress("DEPRECATION") MediaRecorder()

@@ -6,17 +6,23 @@ import androidx.lifecycle.viewModelScope
 import com.prakash.pmeeting.PMeetingApplication
 import com.prakash.pmeeting.data.model.ActionItem
 import com.prakash.pmeeting.data.model.ActionItemStatus
+import com.prakash.pmeeting.data.model.MediaType
 import com.prakash.pmeeting.data.model.Minutes
 import com.prakash.pmeeting.data.model.MinutesStatus
 import com.prakash.pmeeting.data.model.Recording
+import com.prakash.pmeeting.data.model.StorageKind
 import com.prakash.pmeeting.data.model.Transcription
 import com.prakash.pmeeting.data.model.TranscriptionStatus
 import com.prakash.pmeeting.minutes.MinutesService
 import com.prakash.pmeeting.playback.MediaPlayback
 import com.prakash.pmeeting.playback.PlayerState
+import com.prakash.pmeeting.playback.WaveformBackfill
+import com.prakash.pmeeting.playback.WaveformExtractor
 import com.prakash.pmeeting.transcription.AutoTranscription
 import com.prakash.pmeeting.transcription.TranscriptionLanguage
 import com.prakash.pmeeting.transcription.worker.TranscriptionWorker
+import androidx.core.net.toUri
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -30,6 +36,7 @@ import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class DetailViewModel(
     application: Application,
@@ -72,6 +79,61 @@ class DetailViewModel(
 
     val playerState: StateFlow<PlayerState> = playback.state
 
+    /** Precomputed amplitude peaks (0..1) for the audio file's waveform. */
+    private val _waveform = MutableStateFlow(FloatArray(0))
+    val waveform: StateFlow<FloatArray> = _waveform.asStateFlow()
+
+    private var waveformJob: Job? = null
+    private var waveformLoadedFor: Long? = null
+
+    init {
+        // Build the seekable waveform once per audio recording, off the main
+        // thread. Video recordings do not show a waveform.
+        viewModelScope.launch {
+            recording.collect { rec ->
+                if (rec != null && rec.mediaType == MediaType.AUDIO &&
+                    waveformLoadedFor != rec.id
+                ) {
+                    waveformLoadedFor = rec.id
+                    loadWaveform(rec)
+                }
+            }
+        }
+    }
+
+    private fun loadWaveform(rec: Recording) {
+        waveformJob?.cancel()
+        _waveform.value = FloatArray(0)
+        waveformJob = viewModelScope.launch {
+            val cache = (getApplication() as PMeetingApplication).container.waveformCache
+            val path = if (rec.storageKind == StorageKind.INTERNAL_FILE) rec.fileUri else null
+            val signature = WaveformBackfill.signature(rec, path)
+            val buckets = WaveformExtractor.DEFAULT_BUCKETS
+
+            val cached = withContext(Dispatchers.IO) {
+                cache.load(rec.id, signature, buckets)
+            }
+            if (cached != null && cached.isNotEmpty()) {
+                _waveform.value = cached
+                return@launch
+            }
+
+            val peaks = withContext(Dispatchers.IO) {
+                val extracted = WaveformExtractor.extract(
+                    context = getApplication(),
+                    uri = rec.fileUri.toUri(),
+                    fileUriPath = path,
+                    bucketCount = buckets
+                )
+                if (extracted.isNotEmpty()) {
+                    cache.save(rec.id, signature, extracted)
+                }
+                extracted
+            }
+            _waveform.value = peaks
+        }
+    }
+
     /** Currently selected transcription language (persisted app-wide). */
     private val _transcriptionLanguage = MutableStateFlow(languageStore.get())
     val transcriptionLanguage: StateFlow<TranscriptionLanguage> = _transcriptionLanguage.asStateFlow()
@@ -97,6 +159,11 @@ class DetailViewModel(
 
     fun seekTo(positionMs: Long) {
         playback.seekTo(positionMs)
+    }
+
+    /** Sets playback media volume (0..1). */
+    fun setVolume(volume: Float) {
+        playback.setVolume(volume)
     }
 
     /** Jumps [deltaMs] forwards (positive) or backwards (negative), clamped. */

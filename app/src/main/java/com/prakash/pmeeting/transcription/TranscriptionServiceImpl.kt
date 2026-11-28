@@ -3,6 +3,7 @@ package com.prakash.pmeeting.transcription
 import android.content.Context
 import androidx.core.net.toUri
 import com.prakash.pmeeting.data.model.Transcription
+import com.prakash.pmeeting.data.model.TranscriptionSegment
 import com.prakash.pmeeting.data.model.TranscriptionStatus
 import com.prakash.pmeeting.data.repository.RecordingRepository
 import kotlinx.coroutines.Dispatchers
@@ -135,13 +136,23 @@ class TranscriptionServiceImpl(
 
             // Run transcription (off the main thread). The native call cannot
             // be interrupted; if the run was replaced meanwhile, the result is
-            // discarded by writeIfCurrent below.
-            val segments = withContext(Dispatchers.IO) {
-                whisperEngine.transcribeFloat(samples, language = language.langCode)
+            // discarded by writeIfCurrent below. Real native progress (0..100)
+            // is published to TranscriptionProgress for the library UI.
+            TranscriptionProgress.clear(recordingId)
+            val rawSegments = withContext(Dispatchers.IO) {
+                whisperEngine.transcribeFloat(
+                    samples,
+                    language = language.langCode,
+                    progress = object : WhisperEngine.WhisperProgress {
+                        override fun onProgress(percent: Int) {
+                            TranscriptionProgress.set(recordingId, percent)
+                        }
+                    }
+                )
             }
             whisperEngine.release()
 
-            if (segments == null) {
+            if (rawSegments == null) {
                 return writeIfCurrent(recordingId, token) {
                     repository.upsertTranscriptionWithSegments(
                         recordingId = recordingId,
@@ -150,6 +161,9 @@ class TranscriptionServiceImpl(
                     )
                 }
             }
+
+            // Post-process segments to remove artificial duplicates from chunk overlap
+            val segments = deduplicateSegments(rawSegments)
 
             val fullText = segments.joinToString(" ") { it.text.trim() }.trim()
 
@@ -164,6 +178,7 @@ class TranscriptionServiceImpl(
             }
         } finally {
             if (prepared.temporary) prepared.file.delete()
+            TranscriptionProgress.clear(recordingId)
         }
     }
 
@@ -231,5 +246,91 @@ class TranscriptionServiceImpl(
             WhisperModels.ALL.forEach { add(File(modelDir, "${it.id}.bin")) }
         }
         return candidates.firstOrNull { it.exists() && it.isFile && it.length() > 0L }
+    }
+
+    /**
+     * Removes artificial duplicate segments that can appear due to whisper.cpp
+     * chunk-boundary overlap.
+     *
+     * Whisper processes long audio in overlapping chunks (typically 30s with
+     * overlap). At chunk boundaries, the same speech can appear in two adjacent
+     * segments with nearly identical timestamps and text. This function detects
+     * and removes such duplicates while preserving legitimate repetitions.
+     *
+     * Criteria for duplicate detection (all must be true):
+     * 1. The texts are identical or nearly identical (normalized comparison)
+     * 2. The time ranges overlap significantly (start of later segment is before
+     *    end of earlier segment, or the gap is very small)
+     * 3. The later segment is not substantially longer (which would indicate
+     *    genuine continuation rather than repetition)
+     *
+     * Legitimate repetitions (speaker repeats a phrase) are preserved because
+     * they typically have a clear time gap between occurrences.
+     */
+    private fun deduplicateSegments(segments: List<TranscriptionSegment>): List<TranscriptionSegment> {
+        if (segments.size <= 1) return segments
+
+        val result = mutableListOf<TranscriptionSegment>()
+        result.add(segments[0])
+
+        for (i in 1 until segments.size) {
+            val current = segments[i]
+            val previous = result.last()
+
+            if (!isDuplicateSegment(previous, current)) {
+                result.add(current)
+            }
+            // If it's a duplicate, skip it (don't add to result)
+        }
+
+        return result
+    }
+
+    /**
+     * Determines if [current] is an artificial duplicate of [previous].
+     *
+     * Returns true only when there's strong evidence of chunk-boundary overlap:
+     * - Texts are very similar (after normalization)
+     * - The time ranges actually overlap (the later segment starts before the
+     *   earlier one ends)
+     *
+     * A small gap alone is NOT treated as a duplicate: whisper.cpp emits
+     * contiguous segments, so requiring real overlap preserves legitimate
+     * repeated speech (a phrase said twice) that happens to sit close together.
+     */
+    private fun isDuplicateSegment(previous: TranscriptionSegment, current: TranscriptionSegment): Boolean {
+        // Normalize texts for comparison: lowercase, trim, collapse whitespace
+        val prevText = normalizeText(previous.text)
+        val currText = normalizeText(current.text)
+
+        // Quick check: if texts are very different, not a duplicate
+        if (prevText != currText) {
+            // Also check for containment (one text fully contains the other)
+            // which can happen at chunk boundaries
+            if (!prevText.contains(currText) && !currText.contains(prevText)) {
+                return false
+            }
+            // If one contains the other, check if it's a substantial difference
+            val lengthDiff = Math.abs(previous.text.length - current.text.length)
+            if (lengthDiff > previous.text.length * 0.3) {
+                // Substantially different lengths -> likely not a duplicate
+                return false
+            }
+        }
+
+        // Only treat as a duplicate when the time ranges genuinely overlap.
+        // A near-contiguous segment (small gap, no overlap) is kept so repeated
+        // speech is never silently removed.
+        return current.startMs < previous.endMs
+    }
+
+    /**
+     * Normalizes text for comparison: lowercase, trim, collapse multiple spaces.
+     */
+    private fun normalizeText(text: String): String {
+        return text
+            .trim()
+            .lowercase()
+            .replace("\\s+".toRegex(), " ")
     }
 }

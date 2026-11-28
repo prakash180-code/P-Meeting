@@ -90,6 +90,26 @@ class WhisperEngine(private val context: Context) {
         transcribeFloat(samples, nThreads, language)
     }
 
+    /**
+     * Transcribes and reports genuine native progress (0..100) to [progress].
+     * The callback is invoked from the native whisper progress callback while
+     * inference runs; it is not a timer or an estimate.
+     */
+    fun transcribe(
+        samples: FloatArray,
+        nThreads: Int = 4,
+        language: String? = null,
+        progress: WhisperProgress?
+    ): List<TranscriptionSegment>? = synchronized(nativeLock) {
+        if (nativeCtx == 0L) return null
+        transcribeFloat(samples, nThreads, language, progress)
+    }
+
+    /** Receives real whisper.cpp inference progress (0..100). */
+    interface WhisperProgress {
+        fun onProgress(percent: Int)
+    }
+
     fun release() {
         synchronized(nativeLock) {
             if (nativeCtx != 0L) {
@@ -120,6 +140,16 @@ class WhisperEngine(private val context: Context) {
         language: String?
     ): Array<TranscriptionSegment>?
 
+    /** Like [nativeTranscribe] but reports 0..100 progress to [listener]. */
+    private external fun nativeTranscribeProgress(
+        ctxPtr: Long,
+        pcm16: ByteArray,
+        sampleRate: Int,
+        nThreads: Int,
+        language: String?,
+        listener: Any?
+    ): Array<TranscriptionSegment>?
+
     /**
      * Convenience: converts FloatArray (already in -1.0..1.0 range) to int16 PCM
      * bytes for the JNI layer.
@@ -138,11 +168,16 @@ class WhisperEngine(private val context: Context) {
     internal fun transcribeFloat(
         samples: FloatArray,
         nThreads: Int = 4,
-        language: String? = null
+        language: String? = null,
+        progress: WhisperProgress? = null
     ): List<TranscriptionSegment>? = synchronized(nativeLock) {
         if (nativeCtx == 0L) return null
         val pcm = floatToPcm16(samples)
-        val segments = nativeTranscribe(nativeCtx, pcm, 16000, nThreads, language) ?: return null
+        val segments = if (progress != null) {
+            nativeTranscribeProgress(nativeCtx, pcm, 16000, nThreads, language, progress)
+        } else {
+            nativeTranscribe(nativeCtx, pcm, 16000, nThreads, language)
+        } ?: return null
         // whisper.cpp timestamps are centiseconds; expose milliseconds.
         segments.map { segment ->
             segment.copy(

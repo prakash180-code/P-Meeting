@@ -9,6 +9,7 @@ import com.prakash.pmeeting.PMeetingApplication
 import com.prakash.pmeeting.data.model.Recording
 import com.prakash.pmeeting.data.model.TranscriptionStatus
 import com.prakash.pmeeting.transcription.AutoTranscription
+import com.prakash.pmeeting.transcription.TranscriptionProgress
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -89,6 +90,9 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
                 started = SharingStarted.WhileSubscribed(5_000),
                 initialValue = emptyMap()
             )
+
+    /** Live, genuine whisper progress (0..100) per transcribing recording id. */
+    val transcriptionProgress: StateFlow<Map<Long, Int>> = TranscriptionProgress.progress
 
     private val _events = MutableSharedFlow<HomeEvent>(extraBufferCapacity = 8)
     val events: SharedFlow<HomeEvent> = _events.asSharedFlow()

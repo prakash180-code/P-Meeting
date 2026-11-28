@@ -3,12 +3,15 @@ package com.prakash.pmeeting.ui.audio
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -38,7 +41,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -54,6 +60,12 @@ import com.prakash.pmeeting.ui.components.TitleEditorDialog
 import com.prakash.pmeeting.ui.theme.PausedAmber
 import com.prakash.pmeeting.ui.theme.RecordingRed
 import com.prakash.pmeeting.util.Formats
+
+/** One bar per 50 ms microphone sample; matches the ViewModel's 100 samples. */
+private const val WAVE_BAR_COUNT = 100
+
+/** The waveform shows five seconds of audio before it starts scrolling. */
+private const val WAVE_WINDOW_MS = 5_000L
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -157,10 +169,19 @@ fun AudioRecordScreen(
         ) {
             StatusChip(status = uiState.status)
 
+            // Live waveform, styled like a voice-recorder timeline: fine bars
+            // scroll under a time ruler and react to the microphone in real time.
+            LiveWaveform(
+                bars = uiState.audioBars,
+                elapsedMs = uiState.elapsedMs,
+                status = uiState.status,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+
             Text(
                 text = Formats.formatDuration(uiState.elapsedMs),
                 style = MaterialTheme.typography.displayLarge,
-                modifier = Modifier.padding(vertical = 24.dp)
+                modifier = Modifier.padding(vertical = 16.dp)
             )
 
             when (uiState.status) {
@@ -288,5 +309,156 @@ private fun RecorderButton(
         )
     ) {
         Icon(icon, contentDescription = null, modifier = Modifier.size(36.dp))
+    }
+}
+
+/**
+ * Live recording waveform styled like a voice-recorder timeline.
+ *
+ * [bars] holds the most recent normalized levels (oldest first); each one is a
+ * 50 ms sample. The wave grows left-to-right with the take, then scrolls under
+ * the playhead once [WAVE_WINDOW_MS] of audio is on screen. The colours follow
+ * the recorder state, and the height of every bar comes from the microphone, so
+ * the shape changes with the actual sound rather than a fixed animation.
+ */
+@Composable
+private fun LiveWaveform(
+    bars: List<Float>,
+    elapsedMs: Long,
+    status: RecorderStatus,
+    modifier: Modifier = Modifier
+) {
+    val waveColor = when (status) {
+        RecorderStatus.RECORDING -> RecordingRed
+        RecorderStatus.PAUSED -> PausedAmber
+        RecorderStatus.IDLE -> MaterialTheme.colorScheme.primary
+    }
+    // Cyan -> blue -> violet gradient across the track.
+    val waveCyan = Color(0xFF00E5FF)
+    val waveBlue = Color(0xFF2979FF)
+    val waveViolet = Color(0xFF7C4DFF)
+    val axisColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.30f)
+    val labelColor = MaterialTheme.colorScheme.onSurfaceVariant
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(128.dp)
+        ) {
+            val centerY = size.height / 2f
+            val maxHalf = centerY - 6.dp.toPx()
+            val topRule = 1.dp.toPx()
+
+            // Thin rule above the wave, centre axis, then the live bars.
+            drawLine(
+                color = axisColor.copy(alpha = 0.55f),
+                start = Offset(0f, topRule),
+                end = Offset(size.width, topRule),
+                strokeWidth = 1.dp.toPx()
+            )
+            drawLine(
+                color = axisColor,
+                start = Offset(0f, centerY),
+                end = Offset(size.width, centerY),
+                strokeWidth = 1.dp.toPx()
+            )
+
+            val slot = size.width / WAVE_BAR_COUNT
+            val stroke = (slot * 0.6f).coerceIn(1.dp.toPx(), 3.dp.toPx())
+            val minHalf = 1.dp.toPx()
+            bars.forEachIndexed { index, raw ->
+                if (index >= WAVE_BAR_COUNT) return@forEachIndexed
+                val half = (raw.coerceIn(0f, 1f) * maxHalf).coerceAtLeast(minHalf)
+                val x = slot * (index + 0.5f)
+                val frac = (x / size.width).coerceIn(0f, 1f)
+                val barColor = if (frac < 0.5f) {
+                    lerp(waveCyan, waveBlue, frac / 0.5f)
+                } else {
+                    lerp(waveBlue, waveViolet, (frac - 0.5f) / 0.5f)
+                }
+                drawLine(
+                    color = barColor.copy(alpha = 0.9f),
+                    start = Offset(x, centerY - half),
+                    end = Offset(x, centerY + half),
+                    strokeWidth = stroke,
+                    cap = StrokeCap.Round
+                )
+            }
+
+            // Playhead sits at the current sample, so it moves right as the take
+            // fills the window and then stays at the right edge.
+            val playheadX = (slot * bars.size.coerceAtMost(WAVE_BAR_COUNT))
+                .coerceIn(topRule, size.width - topRule)
+            drawLine(
+                color = waveColor,
+                start = Offset(playheadX, 0f),
+                end = Offset(playheadX, size.height),
+                strokeWidth = 1.5.dp.toPx()
+            )
+            drawCircle(
+                color = waveColor,
+                radius = 3.dp.toPx(),
+                center = Offset(playheadX, centerY)
+            )
+        }
+
+        WaveformTicks(color = axisColor)
+        WaveformRuler(
+            elapsedMs = elapsedMs,
+            windowMs = WAVE_WINDOW_MS,
+            color = labelColor
+        )
+    }
+}
+
+/** Small tick marks under the wave at one-second intervals. */
+@Composable
+private fun WaveformTicks(color: Color) {
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(6.dp)
+    ) {
+        val tickCount = 50
+        for (index in 0..tickCount) {
+            val x = size.width * index / tickCount
+            val height = if (index % 10 == 0) size.height else size.height * 0.55f
+            drawLine(
+                color = color,
+                start = Offset(x, 0f),
+                end = Offset(x, height),
+                strokeWidth = 1.dp.toPx()
+            )
+        }
+    }
+}
+
+/**
+ * Elapsed-time labels aligned with the wave. Until five seconds have been
+ * recorded the future labels stay blank, exactly like a recorder timeline that
+ * is still filling up.
+ */
+@Composable
+private fun WaveformRuler(
+    elapsedMs: Long,
+    windowMs: Long,
+    color: Color
+) {
+    val intervals = 5
+    val start = (elapsedMs - windowMs).coerceAtLeast(0L)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        for (index in 0..intervals) {
+            val time = start + windowMs * index / intervals
+            Text(
+                text = if (time <= elapsedMs) Formats.formatDuration(time) else "",
+                style = MaterialTheme.typography.labelSmall,
+                color = color,
+                maxLines = 1
+            )
+        }
     }
 }

@@ -1,6 +1,7 @@
 package com.prakash.pmeeting
 
 import android.app.Application
+import com.prakash.pmeeting.playback.WaveformBackfill
 import com.prakash.pmeeting.transcription.AutoTranscription
 import com.prakash.pmeeting.transcription.TranscriptionNotifications
 import kotlinx.coroutines.CoroutineScope
@@ -40,6 +41,18 @@ class PMeetingApplication : Application() {
                     context = this@PMeetingApplication,
                     repository = container.recordingRepository,
                     modelReady = container.modelManager.hasAnyModelFile()
+                )
+            }
+        }
+
+        // Precompute + cache waveforms for all audio (including files imported
+        // before the waveform feature existed) so they display without re-import.
+        applicationScope.launch {
+            runCatching {
+                WaveformBackfill.run(
+                    context = this@PMeetingApplication,
+                    repository = container.recordingRepository,
+                    cache = container.waveformCache
                 )
             }
         }

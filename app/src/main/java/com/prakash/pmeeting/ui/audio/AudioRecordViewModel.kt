@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlin.math.log10
 
 data class AudioRecordUiState(
     val status: RecorderStatus = RecorderStatus.IDLE,
@@ -38,7 +39,15 @@ data class AudioRecordUiState(
     /** Set after a successful stop; the UI then shows the save dialog. */
     val draft: Draft? = null,
     /** True while a draft is being persisted; blocks another stop/save. */
-    val saving: Boolean = false
+    val saving: Boolean = false,
+    /** Current microphone amplitude (0..32767) for visualization. */
+    val audioLevel: Int = 0,
+    /**
+     * Recent microphone levels (normalized 0..1), oldest first, newest last.
+     * Drives the scrolling recording waveform so each bar reflects the sound a
+     * moment ago rather than a fixed per-bar pattern.
+     */
+    val audioBars: List<Float> = emptyList()
 ) {
     data class Draft(
         val fileUri: String,
@@ -72,6 +81,11 @@ class AudioRecordViewModel(application: Application) : AndroidViewModel(applicat
     val events: SharedFlow<AudioRecordEvent> = _events.asSharedFlow()
 
     private var tickerJob: Job? = null
+    private var levelJob: Job? = null
+    /** Rolling window of normalized mic levels backing the recording waveform. */
+    private val levelHistory = ArrayDeque<Float>()
+    /** Smoothed value drawn for the newest sample (fast attack, slow release). */
+    private var smoothedLevel = 0f
     private var focusRequest: AudioFocusRequest? = null
     private var pausedByInterruption = false
 
@@ -127,6 +141,7 @@ class AudioRecordViewModel(application: Application) : AndroidViewModel(applicat
                 RecordingForegroundService.start(app, video = false)
                 _uiState.update { it.copy(status = RecorderStatus.RECORDING, elapsedMs = 0L) }
                 startTicker()
+                startLevelMeter()
             },
             onFailure = { error ->
                 clock.reset()
@@ -143,7 +158,7 @@ class AudioRecordViewModel(application: Application) : AndroidViewModel(applicat
         if (_uiState.value.status != RecorderStatus.RECORDING) return
         recorder.pause()
         clock.pause()
-        _uiState.update { it.copy(status = RecorderStatus.PAUSED, elapsedMs = clock.elapsedMs()) }
+        _uiState.update { it.copy(status = RecorderStatus.PAUSED, elapsedMs = clock.elapsedMs(), audioLevel = 0) }
     }
 
     fun resumeRecording() {
@@ -339,6 +354,7 @@ class AudioRecordViewModel(application: Application) : AndroidViewModel(applicat
      */
     override fun onCleared() {
         if (_uiState.value.status != RecorderStatus.IDLE) finishAndAutoSave()
+        stopLevelMeter()
         RecordingForegroundService.stop(app)
         super.onCleared()
     }
@@ -352,6 +368,7 @@ class AudioRecordViewModel(application: Application) : AndroidViewModel(applicat
         val current = _uiState.value
         if (current.status == RecorderStatus.IDLE) return false
         stopTicker()
+        stopLevelMeter()
         abandonAudioFocus()
         pausedByInterruption = false
         RecordingForegroundService.stop(app)
@@ -408,7 +425,8 @@ class AudioRecordViewModel(application: Application) : AndroidViewModel(applicat
                     fileUri = file.absolutePath,
                     durationMs = elapsed,
                     suggestedTitle = defaultTitle()
-                )
+                ),
+                audioLevel = 0
             )
         }
     }
@@ -443,6 +461,77 @@ class AudioRecordViewModel(application: Application) : AndroidViewModel(applicat
     private fun stopTicker() {
         tickerJob?.cancel()
         tickerJob = null
+    }
+
+    private fun startLevelMeter() {
+        stopLevelMeter()
+        levelHistory.clear()
+        smoothedLevel = 0f
+        levelJob = viewModelScope.launch {
+            while (isActive) {
+                if (_uiState.value.status == RecorderStatus.RECORDING) {
+                    val amplitude = recorder.getCurrentAmplitude()
+                    val target = normalizeAmplitude(amplitude)
+                    // Fast attack, gentle release: the wave jumps with a clap
+                    // but does not flicker to zero between syllables.
+                    smoothedLevel = if (target >= smoothedLevel) {
+                        target
+                    } else {
+                        smoothedLevel + (target - smoothedLevel) * LEVEL_RELEASE
+                    }
+                    pushLevel(smoothedLevel)
+                    _uiState.update {
+                        it.copy(audioLevel = amplitude, audioBars = levelHistory.toList())
+                    }
+                } else {
+                    // Paused: keep the last wave visible so the user can see
+                    // where the take stopped instead of scrolling it away.
+                    _uiState.update { it.copy(audioLevel = 0) }
+                }
+                delay(50) // 20 samples per second
+            }
+        }
+    }
+
+    /**
+     * Maps a raw MediaRecorder amplitude (0..32767) to a display height using
+     * decibels. A linear mapping makes normal speech tiny while a loud room
+     * pins every bar at the top; the dB scale keeps quiet and loud passages
+     * both readable. The -60 dB floor matches the useful range of phone mics.
+     */
+    private fun normalizeAmplitude(amplitude: Int): Float {
+        if (amplitude <= 0) return 0f
+        val clamped = amplitude.coerceAtMost(32767)
+        val db = 20.0 * log10(clamped.toDouble() / 32767.0)
+        return ((db - LEVEL_FLOOR_DB) / -LEVEL_FLOOR_DB)
+            .toFloat()
+            .coerceIn(0f, 1f)
+    }
+
+    private fun pushLevel(normalized: Float) {
+        if (levelHistory.size >= LEVEL_BAR_COUNT) levelHistory.removeFirst()
+        levelHistory.addLast(normalized)
+    }
+
+    private fun stopLevelMeter() {
+        levelJob?.cancel()
+        levelJob = null
+        levelHistory.clear()
+        _uiState.update { it.copy(audioLevel = 0, audioBars = emptyList()) }
+    }
+
+    private companion object {
+        /**
+         * Number of 50 ms samples kept for the live waveform: 100 samples make
+         * a five-second window that scrolls once the take is longer.
+         */
+        const val LEVEL_BAR_COUNT = 100
+
+        /** Below this level the waveform is treated as silence. */
+        const val LEVEL_FLOOR_DB = -60.0
+
+        /** Share of the gap left on each sample; lower = faster fall-off. */
+        const val LEVEL_RELEASE = 0.28f
     }
 
     private fun requestAudioFocus() {

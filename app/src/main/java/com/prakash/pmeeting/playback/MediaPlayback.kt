@@ -3,15 +3,21 @@ package com.prakash.pmeeting.playback
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.media.audiofx.Visualizer
 import android.net.Uri
 import android.view.Surface
 import androidx.core.net.toUri
 import com.prakash.pmeeting.data.model.Recording
 import com.prakash.pmeeting.data.model.StorageKind
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
 
 data class PlayerState(
     val isPrepared: Boolean = false,
@@ -24,7 +30,13 @@ data class PlayerState(
      * containers that do not expose it). Used to aspect-fit full-screen video
      * without stretching.
      */
-    val videoAspectRatio: Float = 0f
+    val videoAspectRatio: Float = 0f,
+    /** Current audio level for visualization (0..32767). */
+    val audioLevel: Int = 0,
+    /** Per-band waveform levels (0..1) captured from the playing audio. */
+    val audioWaveform: List<Float> = emptyList(),
+    /** Current media volume (0..1). */
+    val volume: Float = 1f
 )
 
 /**
@@ -38,6 +50,9 @@ class MediaPlayback(private val context: Context) {
     private var player: MediaPlayer? = null
     private var loadedRecording: Recording? = null
     private var videoSurface: Surface? = null
+    private var visualizer: Visualizer? = null
+    private var visualizerJob: Job? = null
+    private val visualizerScope = CoroutineScope(Dispatchers.Default)
 
     private val _state = MutableStateFlow(PlayerState())
     val state: StateFlow<PlayerState> = _state.asStateFlow()
@@ -94,6 +109,11 @@ class MediaPlayback(private val context: Context) {
                 return
             }
             _state.update { it.copy(isPlaying = playing) }
+            // Playback visualization is drawn from the file's precomputed
+            // waveform, so no live Visualizer capture runs while playing.
+            if (!playing) {
+                stopVisualizer()
+            }
             return
         }
         release()
@@ -134,10 +154,12 @@ class MediaPlayback(private val context: Context) {
                 _state.value = PlayerState(
                     error = "Playback failed (code $what/$extra). The file may be missing or in an unsupported format."
                 )
+                stopVisualizer()
                 true
             }
             newPlayer.setOnCompletionListener {
-                _state.update { it.copy(isPlaying = false, positionMs = it.durationMs) }
+                _state.update { it.copy(isPlaying = false, positionMs = it.durationMs, audioLevel = 0) }
+                stopVisualizer()
             }
             newPlayer.prepareAsync()
             player = newPlayer
@@ -160,6 +182,13 @@ class MediaPlayback(private val context: Context) {
         _state.update { it.copy(positionMs = positionMs) }
     }
 
+    /** Sets media volume (0..1) for the current player, if any. */
+    fun setVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        runCatching { player?.setVolume(clamped, clamped) }
+        _state.update { it.copy(volume = clamped) }
+    }
+
     /** Poll current position; called periodically from the UI layer. */
     fun refreshPosition() {
         val current = player ?: return
@@ -175,6 +204,7 @@ class MediaPlayback(private val context: Context) {
     }
 
     fun release() {
+        stopVisualizer()
         runCatching { player?.stop() }
         runCatching { player?.release() }
         player = null
@@ -188,5 +218,80 @@ class MediaPlayback(private val context: Context) {
         } else {
             player.setDataSource(context, recording.fileUri.toUri())
         }
+    }
+
+    private fun startVisualizer(mediaPlayer: MediaPlayer) {
+        stopVisualizer()
+        visualizerJob = visualizerScope.launch {
+            try {
+                val viz = Visualizer(mediaPlayer.audioSessionId)
+                viz.setEnabled(false)
+                // Capture waveform data (not FFT) for level visualization
+                viz.captureSize = Visualizer.getCaptureSizeRange()[1]
+                // Per-band smoothing state, shared across capture callbacks so
+                // bar movement is fluid without lagging far behind the sound.
+                val bandCount = 20
+                val bandGain = 2.5 // expand quiet audio; loud audio clamps at 1
+                val smooth = 0.5f // 0..1; higher = smoother/slower
+                val smoothed = FloatArray(bandCount)
+                viz.setDataCaptureListener(
+                    object : Visualizer.OnDataCaptureListener {
+                        override fun onWaveFormDataCapture(visualizer: Visualizer, waveform: ByteArray, samplingRate: Int) {
+                            // Visualizer samples are unsigned bytes centered at 128.
+                            // Subtract the 128 DC offset first so silence is zero;
+                            // otherwise silence reads as a loud constant signal.
+                            val sampleCount = waveform.size
+                            if (sampleCount == 0) return
+                            val bands = FloatArray(bandCount)
+                            var totalSquares = 0.0
+                            for (band in 0 until bandCount) {
+                                val start = band * sampleCount / bandCount
+                                val end = ((band + 1) * sampleCount / bandCount)
+                                    .coerceAtLeast(start + 1)
+                                var sumSquares = 0.0
+                                for (index in start until end) {
+                                    val sample = (waveform[index].toInt() and 0xFF) - 128
+                                    sumSquares += sample * sample.toDouble()
+                                }
+                                totalSquares += sumSquares
+                                val rms = kotlin.math.sqrt(sumSquares / (end - start))
+                                // Each bar is computed from its own samples, with gain
+                                // so quiet passages stay visible and loud ones stay in range.
+                                bands[band] = (rms / 128.0 * bandGain).coerceIn(0.0, 1.0).toFloat()
+                            }
+                            for (band in 0 until bandCount) {
+                                smoothed[band] = (smoothed[band] * smooth + bands[band] * (1f - smooth))
+                                    .coerceIn(0f, 1f)
+                            }
+                            val overallRms = kotlin.math.sqrt(totalSquares / sampleCount)
+                            val level = (overallRms / 128.0 * bandGain * 32767.0)
+                                .toInt().coerceIn(0, 32767)
+                            _state.update { it.copy(audioLevel = level, audioWaveform = smoothed.toList()) }
+                        }
+
+                        override fun onFftDataCapture(visualizer: Visualizer, fft: ByteArray, samplingRate: Int) {
+                            // Not used
+                        }
+                    },
+                    Visualizer.getMaxCaptureRate() / 2,
+                    true, // waveform
+                    false // fft
+                )
+                viz.setEnabled(true)
+                visualizer = viz
+            } catch (e: Exception) {
+                // Visualizer not available (e.g., no audio session, permissions)
+                // Audio level will remain at 0
+            }
+        }
+    }
+
+    private fun stopVisualizer() {
+        visualizerJob?.cancel()
+        visualizerJob = null
+        runCatching { visualizer?.setEnabled(false) }
+        runCatching { visualizer?.release() }
+        visualizer = null
+        _state.update { it.copy(audioLevel = 0, audioWaveform = emptyList()) }
     }
 }

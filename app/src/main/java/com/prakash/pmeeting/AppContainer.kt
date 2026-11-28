@@ -15,6 +15,7 @@ import com.prakash.pmeeting.data.local.TranscriptionSegmentDao
 import com.prakash.pmeeting.data.repository.RecordingRepository
 import com.prakash.pmeeting.minutes.MinutesService
 import com.prakash.pmeeting.minutes.MinutesServiceImpl
+import com.prakash.pmeeting.playback.WaveformCache
 import com.prakash.pmeeting.sharing.SharedImportManager
 import com.prakash.pmeeting.transcription.ModelManager
 import com.prakash.pmeeting.transcription.TranscriptionLanguageStore
@@ -56,6 +57,9 @@ class AppContainer(
 
     /** Shared Whisper engine instance used by both model validation and transcription. */
     val whisperEngine: WhisperEngine = WhisperEngine(application.applicationContext)
+
+    /** Persistent cache of precomputed playback waveform peaks. */
+    val waveformCache: WaveformCache = WaveformCache(application.applicationContext)
 
     /** Persisted transcription language preference (Auto / US English). */
     val languageStore: TranscriptionLanguageStore = TranscriptionLanguageStore.create(application.applicationContext)

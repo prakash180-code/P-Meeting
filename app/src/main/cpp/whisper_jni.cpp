@@ -21,6 +21,43 @@
 static jclass g_segmentCls = nullptr;
 static jmethodID g_segmentCtor = nullptr;
 
+// Cached JavaVM + progress-listener method, used to report whisper progress
+// (0..100) back to Kotlin from the native progress callback.
+static JavaVM *g_vm = nullptr;
+static jclass g_progressCls = nullptr;
+static jmethodID g_progressMethod = nullptr;
+
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void * /*reserved*/) {
+    g_vm = vm;
+    return JNI_VERSION_1_6;
+}
+
+// whisper.cpp progress callback: forwards the 0..100 value to the Kotlin
+// WhisperProgress listener supplied by the caller.
+static void whisper_progress_cb(
+        whisper_context * /*ctx*/, whisper_state * /*state*/, int progress, void *user_data) {
+    if (g_vm == nullptr || user_data == nullptr) {
+        return;
+    }
+    JNIEnv *env = nullptr;
+    if (g_vm->AttachCurrentThread(&env, nullptr) != JNI_OK || env == nullptr) {
+        return;
+    }
+    if (g_progressCls == nullptr) {
+        jclass cls = env->FindClass(
+                "com/prakash/pmeeting/transcription/WhisperEngine$WhisperProgress");
+        if (cls == nullptr) {
+            return;
+        }
+        g_progressCls = reinterpret_cast<jclass>(env->NewGlobalRef(cls));
+        env->DeleteLocalRef(cls);
+        g_progressMethod = env->GetMethodID(g_progressCls, "onProgress", "(I)V");
+    }
+    if (g_progressMethod != nullptr) {
+        env->CallVoidMethod(reinterpret_cast<jobject>(user_data), g_progressMethod, progress);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Helper: convert jbyteArray to float array (16-bit PCM -> float32)
 // ---------------------------------------------------------------------------
@@ -41,6 +78,37 @@ static void pcm16_to_float(const jbyte *pcm, int n_samples, float *out) {
 // ---------------------------------------------------------------------------
 // JNI: com.prakash.pmeeting.transcription.WhisperEngine
 // ---------------------------------------------------------------------------
+
+// Builds the TranscriptionSegment[] result from a finished whisper context.
+static jobjectArray build_segments(JNIEnv *env, whisper_context *ctx) {
+    int n_segments = whisper_full_n_segments(ctx);
+
+    if (!g_segmentCls) {
+        jclass cls = env->FindClass("com/prakash/pmeeting/data/model/TranscriptionSegment");
+        g_segmentCls = reinterpret_cast<jclass>(env->NewGlobalRef(cls));
+        env->DeleteLocalRef(cls);
+        g_segmentCtor = env->GetMethodID(g_segmentCls, "<init>", "(JJLjava/lang/String;)V");
+    }
+
+    jobjectArray segments = env->NewObjectArray(n_segments, g_segmentCls, nullptr);
+
+    for (int i = 0; i < n_segments; ++i) {
+        const char *text = whisper_full_get_segment_text(ctx, i);
+        int64_t t0 = whisper_full_get_segment_t0(ctx, i);
+        int64_t t1 = whisper_full_get_segment_t1(ctx, i);
+
+        jstring jtext = env->NewStringUTF(text ? text : "");
+        jobject segment = env->NewObject(g_segmentCls, g_segmentCtor,
+                                         static_cast<jlong>(t0),
+                                         static_cast<jlong>(t1),
+                                         jtext);
+        env->SetObjectArrayElement(segments, i, segment);
+        env->DeleteLocalRef(segment);
+        env->DeleteLocalRef(jtext);
+    }
+
+    return segments;
+}
 
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_prakash_pmeeting_transcription_WhisperEngine_nativeInit(
@@ -124,33 +192,65 @@ Java_com_prakash_pmeeting_transcription_WhisperEngine_nativeTranscribe(
         return nullptr;
     }
 
-    // Collect segments
-    int n_segments = whisper_full_n_segments(ctx);
+    return build_segments(env, ctx);
+}
 
-    // Cache class references
-    if (!g_segmentCls) {
-        jclass cls = env->FindClass("com/prakash/pmeeting/data/model/TranscriptionSegment");
-        g_segmentCls = reinterpret_cast<jclass>(env->NewGlobalRef(cls));
-        env->DeleteLocalRef(cls);
-        g_segmentCtor = env->GetMethodID(g_segmentCls, "<init>", "(JJLjava/lang/String;)V");
+// New overload: same as nativeTranscribe but reports progress (0..100) to the
+// supplied WhisperProgress listener while whisper_full runs.
+extern "C" JNIEXPORT jobject JNICALL
+Java_com_prakash_pmeeting_transcription_WhisperEngine_nativeTranscribeProgress(
+        JNIEnv *env, jobject /*thiz*/, jlong ctxPtr, jbyteArray pcm16, jint sampleRate,
+        jint nThreads, jstring language, jobject listener) {
+
+    whisper_context *ctx = reinterpret_cast<whisper_context *>(ctxPtr);
+    if (!ctx) {
+        return nullptr;
     }
 
-    jobjectArray segments = env->NewObjectArray(n_segments, g_segmentCls, nullptr);
+    jbyte *pcm = env->GetByteArrayElements(pcm16, nullptr);
+    jsize n_bytes = env->GetArrayLength(pcm16);
+    int n_samples = n_bytes / 2;
 
-    for (int i = 0; i < n_segments; ++i) {
-        const char *text = whisper_full_get_segment_text(ctx, i);
-        int64_t t0 = whisper_full_get_segment_t0(ctx, i);
-        int64_t t1 = whisper_full_get_segment_t1(ctx, i);
+    std::vector<float> samples(n_samples);
+    pcm16_to_float(pcm, n_samples, samples.data());
 
-        jstring jtext = env->NewStringUTF(text ? text : "");
-        jobject segment = env->NewObject(g_segmentCls, g_segmentCtor,
-                                         static_cast<jlong>(t0),
-                                         static_cast<jlong>(t1),
-                                         jtext);
-        env->SetObjectArrayElement(segments, i, segment);
-        env->DeleteLocalRef(segment);
-        env->DeleteLocalRef(jtext);
+    env->ReleaseByteArrayElements(pcm16, pcm, JNI_ABORT);
+
+    whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
+    params.print_progress = 0;
+    params.print_timestamps = 0;
+    params.print_realtime = 0;
+    params.n_threads = nThreads > 0 ? nThreads : 4;
+    params.n_max_text_ctx = 16384;
+    params.offset_ms = 0;
+    params.duration_ms = 0;
+
+    const char *lang = nullptr;
+    if (language != nullptr) {
+        lang = env->GetStringUTFChars(language, nullptr);
+        if (lang != nullptr) {
+            params.language = lang;
+            params.detect_language = false;
+        }
+    } else {
+        params.language = nullptr;
+        params.detect_language = false;
     }
 
-    return segments;
+    if (listener != nullptr) {
+        params.progress_callback = whisper_progress_cb;
+        params.progress_callback_user_data = listener;
+    }
+
+    int result = whisper_full(ctx, params, samples.data(), n_samples);
+
+    if (lang != nullptr) {
+        env->ReleaseStringUTFChars(language, lang);
+    }
+
+    if (result != 0) {
+        return nullptr;
+    }
+
+    return build_segments(env, ctx);
 }

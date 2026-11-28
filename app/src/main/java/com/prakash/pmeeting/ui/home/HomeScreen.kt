@@ -47,6 +47,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -74,6 +75,7 @@ import com.prakash.pmeeting.data.model.Recording
 import com.prakash.pmeeting.data.model.StorageKind
 import com.prakash.pmeeting.data.model.TranscriptionStatus
 import com.prakash.pmeeting.ui.components.ConfirmDialog
+import com.prakash.pmeeting.ui.components.PrakashWatermark
 import com.prakash.pmeeting.ui.components.EmptyState
 import com.prakash.pmeeting.ui.components.SearchField
 import com.prakash.pmeeting.ui.components.TitleEditorDialog
@@ -93,6 +95,7 @@ fun HomeScreen(
 ) {
     val recordings by viewModel.recordings.collectAsStateWithLifecycle()
     val transcriptionStatuses by viewModel.transcriptionStatuses.collectAsStateWithLifecycle()
+    val transcriptionProgress by viewModel.transcriptionProgress.collectAsStateWithLifecycle()
     val selectedIds by viewModel.selectedIds.collectAsStateWithLifecycle()
     val selectionMode by viewModel.selectionMode.collectAsStateWithLifecycle()
     val showArchived by viewModel.showArchived.collectAsStateWithLifecycle()
@@ -168,11 +171,14 @@ fun HomeScreen(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         bottomBar = {
             if (!selectionMode) {
-                ActionRow(
-                    onRecordAudio = onOpenAudioRecorder,
-                    onRecordVideo = onOpenVideoRecorder,
-                    onImport = { importLauncher.launch(arrayOf("audio/*", "video/*")) }
-                )
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    PrakashWatermark()
+                    ActionRow(
+                        onRecordAudio = onOpenAudioRecorder,
+                        onRecordVideo = onOpenVideoRecorder,
+                        onImport = { importLauncher.launch(arrayOf("audio/*", "video/*")) }
+                    )
+                }
             }
         }
     ) { padding ->
@@ -225,6 +231,7 @@ fun HomeScreen(
                                 isSelected = isSelected,
                                 selectionMode = selectionMode,
                                 transcriptionStatus = transcriptionStatuses[recording.id],
+                                transcriptionProgress = transcriptionProgress[recording.id],
                                 onOpen = { if (selectionMode) viewModel.toggleSelection(recording.id) else onOpenRecording(recording.id) },
                                 onToggleSelection = { viewModel.toggleSelection(recording.id) },
                                 onOpenTranscription = { onOpenTranscript(recording.id) },
@@ -432,6 +439,7 @@ private fun RecordingCard(
     isSelected: Boolean,
     selectionMode: Boolean,
     transcriptionStatus: TranscriptionStatus?,
+    transcriptionProgress: Int?,
     onOpen: () -> Unit,
     onToggleSelection: () -> Unit,
     onOpenTranscription: () -> Unit,
@@ -485,6 +493,15 @@ private fun RecordingCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                // Percentage + bar appear only while transcribing. Completed,
+                // failed and pending states are shown by the inline status badge
+                // (green tick / warning / clock) with no extra row.
+                if (!selectionMode && transcriptionStatus == TranscriptionStatus.PROCESSING) {
+                    TranscriptionProgressLine(
+                        percent = transcriptionProgress,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
             }
             if (!selectionMode) {
                 TranscriptionStatusBadge(
@@ -532,6 +549,45 @@ private fun RecordingCard(
  * menu. It reflects the persisted status only: a recording that has merely
  * been saved is never shown as completed.
  */
+/**
+ * Compact "Transcribing XX%" line with a thin progress bar, shown only while a
+ * recording is actively transcribing. The percentage is genuine whisper.cpp
+ * progress; when it is not available yet the bar is indeterminate (never a
+ * fabricated timer value). Completed/failed/pending use the inline badge only.
+ */
+@Composable
+private fun TranscriptionProgressLine(
+    percent: Int?,
+    modifier: Modifier = Modifier
+) {
+    val indeterminate = percent == null
+    val progress = (percent ?: 0).coerceIn(0, 100) / 100f
+    Column(modifier = modifier.fillMaxWidth()) {
+        Text(
+            text = if (indeterminate) "Transcribing…" else "Transcribing $percent%",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1
+        )
+        if (indeterminate) {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp)
+                    .height(3.dp)
+            )
+        } else {
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp)
+                    .height(3.dp)
+            )
+        }
+    }
+}
+
 @Composable
 private fun TranscriptionStatusBadge(
     status: TranscriptionStatus?,
