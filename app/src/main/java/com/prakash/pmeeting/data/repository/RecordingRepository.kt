@@ -29,14 +29,24 @@ import com.prakash.pmeeting.data.model.Transcription
 import com.prakash.pmeeting.data.model.TranscriptionSegment
 import com.prakash.pmeeting.util.FileNaming
 import com.prakash.pmeeting.util.Formats
+import com.prakash.pmeeting.util.RecordingNames
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
+
+/** Result of a rename attempt; failures always leave the original file intact. */
+sealed interface RenameOutcome {
+    data class Success(val title: String, val fileName: String) : RenameOutcome
+    data class Failure(val message: String) : RenameOutcome
+}
 
 /**
  * Single entry point for recording persistence in Phase 1.
@@ -54,6 +64,12 @@ class RecordingRepository(
     private val actionItemDao: ActionItemDao,
     private val context: Context
 ) {
+
+    /**
+     * Serializes "check for an existing row, then insert" so a retry, a dispose
+     * callback and startup recovery cannot create two rows for one file.
+     */
+    private val saveMutex = Mutex()
 
     val recordings: Flow<List<Recording>> =
         dao.observeAll().map { entities -> entities.map { it.toModel() } }
@@ -212,6 +228,233 @@ class RecordingRepository(
             val file = File(fileUri)
             !file.exists() || file.delete()
         }
+    }
+
+    // ------------------------------------------------------------------ //
+    // Durable recording save, rename and crash recovery
+
+    /**
+     * Persists a finalized take that already lives in permanent app storage.
+     *
+     * This is the mandatory half of the record flow: it runs as soon as the
+     * recorder is stopped, before any rename UI is shown, so an optional
+     * filename edit can never decide whether the audio survives.
+     *
+     * Idempotent: a file path that already has a library row returns that row
+     * instead of creating a second entry (double-stop / retry / recovery).
+     *
+     * @throws IOException when the file is missing or empty.
+     */
+    suspend fun saveFinalizedRecording(
+        file: File,
+        durationMs: Long,
+        mediaType: MediaType
+    ): Long = withContext(Dispatchers.IO) {
+        saveMutex.withLock {
+            if (!file.exists() || !file.isFile) {
+                throw IOException("The recording file was not found.")
+            }
+            if (file.length() <= 0L) {
+                throw IOException("The recording file is empty.")
+            }
+            // Already persisted (retry after a timeout, duplicate stop,
+            // recovery): never insert a second row for the same file.
+            dao.getByFileUri(file.absolutePath)?.let { return@withLock it.id }
+
+            val probed = probeDuration(file)
+            val entity = com.prakash.pmeeting.data.local.RecordingEntity(
+                title = file.nameWithoutExtension.ifBlank { RecordingNames.defaultStem() },
+                createdAt = System.currentTimeMillis(),
+                // Prefer the real container duration; the wall clock over-counts
+                // pauses, while the finalized file is exact.
+                durationMs = probed ?: durationMs.coerceAtLeast(0L),
+                mediaType = mediaType,
+                source = RecordingSource.RECORDED,
+                storageKind = StorageKind.INTERNAL_FILE,
+                fileUri = file.absolutePath,
+                mimeType = if (mediaType == MediaType.VIDEO) "video/mp4" else "audio/mp4",
+                sizeBytes = file.length()
+            )
+            dao.insert(entity)
+        }
+    }
+
+    /**
+     * Scans the app's recording folders for finalized files that have no
+     * library row (for example the process died between `MediaRecorder.stop()`
+     * and the database insert) and restores them.
+     *
+     * Only files produced by the recorder are considered, so an imported copy
+     * whose entry the user deleted is not resurrected. Files that cannot be
+     * decoded as media, or are still zero-length, are left untouched and are
+     * never deleted here.
+     *
+     * @return ids of the recordings that were restored.
+     */
+    suspend fun recoverOrphanedRecordings(): List<Long> = withContext(Dispatchers.IO) {
+        saveMutex.withLock {
+            val knownPaths = dao.getAll().mapTo(mutableSetOf()) { it.fileUri }
+            val recovered = mutableListOf<Long>()
+            for (type in listOf(MediaType.AUDIO, MediaType.VIDEO)) {
+                val files = mediaDir(type).listFiles()?.filter { it.isFile } ?: continue
+                for (file in files) {
+                    if (file.absolutePath in knownPaths) continue
+                    if (!looksLikeRecordingOutput(file.name)) continue
+                    if (file.length() <= 0L) continue
+                    // A partially written/truncated take has no readable
+                    // duration; keep the bytes but do not present it as a
+                    // playable recording.
+                    val duration = probeDuration(file) ?: continue
+                    if (duration <= 0L) continue
+                    // A concurrent save may have won the race while we probed.
+                    if (dao.getByFileUri(file.absolutePath) != null) {
+                        knownPaths += file.absolutePath
+                        continue
+                    }
+                    val inserted = runCatching {
+                        dao.insert(
+                            com.prakash.pmeeting.data.local.RecordingEntity(
+                                title = file.nameWithoutExtension,
+                                createdAt = file.lastModified().takeIf { it > 0L }
+                                    ?: System.currentTimeMillis(),
+                                durationMs = duration,
+                                mediaType = type,
+                                source = RecordingSource.RECORDED,
+                                storageKind = StorageKind.INTERNAL_FILE,
+                                fileUri = file.absolutePath,
+                                mimeType = guessMimeType(file.name)
+                                    .ifBlank { if (type == MediaType.VIDEO) "video/mp4" else "audio/mp4" },
+                                sizeBytes = file.length()
+                            )
+                        )
+                    }.getOrNull()
+                    if (inserted != null) {
+                        knownPaths += file.absolutePath
+                        recovered += inserted
+                    }
+                }
+            }
+            recovered
+        }
+    }
+
+    /**
+     * Renames a recording's file and library title in one safe operation.
+     *
+     * The file is renamed (or, if the filesystem refuses an in-place rename,
+     * copied and verified) before the database is touched. If any step fails
+     * the original file and row are kept, and no second row is ever created.
+     * Duplicate names are resolved with a ` (1)` suffix. The original extension
+     * is always preserved.
+     */
+    suspend fun renameRecording(id: Long, requestedName: String): RenameOutcome =
+        withContext(Dispatchers.IO) {
+            val existing = dao.getById(id)
+                ?: return@withContext RenameOutcome.Failure("Recording not found.")
+            val validation = RecordingNames.validationError(requestedName)
+            if (validation != null) return@withContext RenameOutcome.Failure(validation)
+
+            // Imported links keep their original file; only the title changes.
+            if (existing.storageKind != StorageKind.INTERNAL_FILE) {
+                val title = requestedName.trim()
+                runCatching { dao.update(existing.copy(title = title)) }
+                    .onFailure { return@withContext RenameOutcome.Failure("Could not update the title.") }
+                return@withContext RenameOutcome.Success(title, title)
+            }
+
+            val original = File(existing.fileUri)
+            if (!original.exists() || !original.isFile || original.length() <= 0L) {
+                return@withContext RenameOutcome.Failure(
+                    "The recording file is missing. The library entry was kept."
+                )
+            }
+            val extension = original.extension.ifBlank {
+                if (existing.mediaType == MediaType.VIDEO) "mp4" else "m4a"
+            }
+            val requestedStem = RecordingNames.stemOf(requestedName, extension)
+            val stemError = RecordingNames.validationError(requestedStem)
+            if (stemError != null) return@withContext RenameOutcome.Failure(stemError)
+
+            val directory = original.parentFile
+                ?: return@withContext RenameOutcome.Failure("The recording folder is unavailable.")
+            val stem = RecordingNames.uniqueStem(requestedStem) { candidate ->
+                val candidateFile = File(directory, "$candidate.$extension")
+                candidateFile.exists() &&
+                    candidateFile.absolutePath != original.absolutePath
+            }
+            val target = File(directory, "$stem.$extension")
+
+            if (target.absolutePath != original.absolutePath) {
+                val moved = moveFile(original, target)
+                if (!moved) {
+                    return@withContext RenameOutcome.Failure(
+                        "Could not rename the file. The original recording was kept."
+                    )
+                }
+            }
+
+            val updated = runCatching {
+                dao.update(
+                    existing.copy(
+                        title = stem,
+                        fileUri = target.absolutePath,
+                        sizeBytes = target.length()
+                    )
+                )
+            }
+            if (updated.isFailure) {
+                // Keep the file name and the database consistent: put the file
+                // back if the row could not be updated.
+                if (target.absolutePath != original.absolutePath) {
+                    runCatching { moveFile(target, original) }
+                }
+                return@withContext RenameOutcome.Failure(
+                    "Could not update the library entry. The original name was kept."
+                )
+            }
+            RenameOutcome.Success(stem, target.name)
+        }
+
+    /**
+     * Moves [source] to [target] without ever deleting the source before the
+     * destination is confirmed. Returns false (and cleans up a partial target)
+     * on failure.
+     */
+    private fun moveFile(source: File, target: File): Boolean {
+        if (target.exists()) return false
+        val sourceLength = source.length()
+        // Capture the size first: after a successful renameTo the source path no
+        // longer exists and would report 0 bytes.
+        if (runCatching { source.renameTo(target) }.getOrDefault(false)) {
+            return target.exists() && target.length() == sourceLength
+        }
+        // Fallback for filesystems that refuse an in-place rename: copy,
+        // verify the byte count, then delete the original.
+        return runCatching {
+            source.copyTo(target, overwrite = false)
+            if (target.length() != sourceLength) {
+                throw IOException("The renamed file was incomplete.")
+            }
+            if (!source.delete()) {
+                throw IOException("The original file could not be removed.")
+            }
+            true
+        }.getOrElse {
+            runCatching { if (target.exists()) target.delete() }
+            false
+        }
+    }
+
+    /** True for files this app's recorders produce (not arbitrary imports). */
+    private fun looksLikeRecordingOutput(name: String): Boolean {
+        if (name.endsWith(".tmp", ignoreCase = true)) return false
+        val stem = name.substringBeforeLast('.')
+        val hasRecordingPrefix = stem.startsWith("Recording_") ||
+            stem.startsWith("PM_AUDIO_") ||
+            stem.startsWith("PM_VIDEO_")
+        if (!hasRecordingPrefix) return false
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return ext in setOf("m4a", "mp4", "aac", "3gp", "amr", "wav", "ogg")
     }
 
     // ------------------------------------------------------------------ //

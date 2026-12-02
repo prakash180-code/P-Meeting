@@ -26,6 +26,14 @@ interface RecordingDao {
     @Query("SELECT * FROM recordings WHERE id = :id")
     suspend fun getById(id: Long): RecordingEntity?
 
+    /** Used by startup recovery to avoid importing the same file twice. */
+    @Query("SELECT * FROM recordings WHERE fileUri = :fileUri LIMIT 1")
+    suspend fun getByFileUri(fileUri: String): RecordingEntity?
+
+    /** All rows, used by the orphan-file recovery scan. */
+    @Query("SELECT * FROM recordings")
+    suspend fun getAll(): List<RecordingEntity>
+
     @Query("SELECT * FROM recordings WHERE id = :id AND archived = 0")
     suspend fun getActiveById(id: Long): RecordingEntity?
 

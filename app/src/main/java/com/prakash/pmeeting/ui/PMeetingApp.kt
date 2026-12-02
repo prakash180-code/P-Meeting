@@ -19,6 +19,7 @@ import com.prakash.pmeeting.ui.detail.DetailScreen
 import com.prakash.pmeeting.ui.email.EmailDraftScreen
 import com.prakash.pmeeting.ui.home.HomeScreen
 import com.prakash.pmeeting.ui.minutes.MinutesScreen
+import com.prakash.pmeeting.ui.rename.RenameRecordingScreen
 import com.prakash.pmeeting.ui.settings.SettingsScreen
 import com.prakash.pmeeting.ui.share.ShareImportScreen
 import com.prakash.pmeeting.ui.transcript.TranscriptScreen
@@ -29,6 +30,7 @@ object Routes {
     const val HOME = "home"
     const val AUDIO_RECORD = "audioRecord"
     const val VIDEO_RECORD = "videoRecord"
+    const val RENAME = "rename/{recordingId}"
     const val SHARE_IMPORT = "shareImport"
     const val DETAIL = "detail/{recordingId}"
     const val TRANSCRIPT = "transcript/{recordingId}"
@@ -38,6 +40,7 @@ object Routes {
     const val SETTINGS = "settings"
 
     fun detail(id: Long): String = "detail/$id"
+    fun rename(id: Long): String = "rename/$id"
     fun transcript(id: Long): String = "transcript/$id"
     fun minutes(id: Long): String = "minutes/$id"
     fun actionItems(id: Long): String = "actionItems/$id"
@@ -97,11 +100,38 @@ fun PMeetingApp(
         }
 
         composable(Routes.AUDIO_RECORD) {
-            AudioRecordScreen(onDone = { navController.popBackStack() })
+            AudioRecordScreen(
+                onDone = { navController.popBackStack() },
+                onSaved = { id ->
+                    navController.navigate(Routes.rename(id)) {
+                        // The take is saved; the recorder screen must not remain
+                        // behind the rename screen.
+                        popUpTo(Routes.AUDIO_RECORD) { inclusive = true }
+                    }
+                }
+            )
         }
 
         composable(Routes.VIDEO_RECORD) {
-            VideoRecordScreen(onDone = { navController.popBackStack() })
+            VideoRecordScreen(
+                onDone = { navController.popBackStack() },
+                onSaved = { id ->
+                    navController.navigate(Routes.rename(id)) {
+                        popUpTo(Routes.VIDEO_RECORD) { inclusive = true }
+                    }
+                }
+            )
+        }
+
+        composable(
+            route = Routes.RENAME,
+            arguments = listOf(navArgument("recordingId") { type = NavType.LongType })
+        ) { backStackEntry ->
+            val id = backStackEntry.arguments?.getLong("recordingId") ?: -1L
+            RenameRecordingScreen(
+                recordingId = id,
+                onDone = { navController.backToLibrary() }
+            )
         }
 
         composable(

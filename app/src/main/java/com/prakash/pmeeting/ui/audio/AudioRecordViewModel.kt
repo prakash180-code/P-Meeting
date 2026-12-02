@@ -9,15 +9,11 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.prakash.pmeeting.PMeetingApplication
 import com.prakash.pmeeting.data.model.MediaType
-import com.prakash.pmeeting.data.model.Recording
-import com.prakash.pmeeting.data.model.RecordingSource
-import com.prakash.pmeeting.data.model.StorageKind
 import com.prakash.pmeeting.recording.AudioRecorder
 import com.prakash.pmeeting.recording.RecorderStatus
 import com.prakash.pmeeting.recording.RecordingFinalizer
 import com.prakash.pmeeting.recording.RecordingForegroundService
 import com.prakash.pmeeting.transcription.AutoTranscription
-import com.prakash.pmeeting.util.Formats
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -36,10 +32,10 @@ data class AudioRecordUiState(
     val elapsedMs: Long = 0L,
     val micPermissionGranted: Boolean = false,
     val error: String? = null,
-    /** Set after a successful stop; the UI then shows the save dialog. */
-    val draft: Draft? = null,
-    /** True while a draft is being persisted; blocks another stop/save. */
+    /** True while a finalized take is being written to the library. */
     val saving: Boolean = false,
+    /** True when saving failed but the finalized file is still on disk. */
+    val canRetrySave: Boolean = false,
     /** Current microphone amplitude (0..32767) for visualization. */
     val audioLevel: Int = 0,
     /**
@@ -48,17 +44,14 @@ data class AudioRecordUiState(
      * moment ago rather than a fixed per-bar pattern.
      */
     val audioBars: List<Float> = emptyList()
-) {
-    data class Draft(
-        val fileUri: String,
-        val durationMs: Long,
-        val suggestedTitle: String
-    )
-}
+)
 
 sealed interface AudioRecordEvent {
-    data object RecordingSaved : AudioRecordEvent
-    data object DraftDiscarded : AudioRecordEvent
+    /**
+     * A finalized take is safely in the library. [openRename] is false when the
+     * user left the screen (back/dispose); then the screen should simply close.
+     */
+    data class RecordingSaved(val recordingId: Long, val openRename: Boolean) : AudioRecordEvent
     data object SaveFailed : AudioRecordEvent
 }
 
@@ -93,7 +86,7 @@ class AudioRecordViewModel(application: Application) : AndroidViewModel(applicat
         when (change) {
             AudioManager.AUDIOFOCUS_LOSS -> {
                 pausedByInterruption = false
-                stopAsDraft()
+                stopAndSave(openRename = true)
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
@@ -122,7 +115,10 @@ class AudioRecordViewModel(application: Application) : AndroidViewModel(applicat
 
     fun startRecording() {
         val current = _uiState.value
-        if (current.status != RecorderStatus.IDLE || current.draft != null) return
+        if (current.status != RecorderStatus.IDLE || current.saving) return
+        // A failed save still owns the finalized file until it is retried;
+        // starting a new take now would orphan it.
+        if (pendingTake != null) return
         if (!current.micPermissionGranted) {
             _uiState.update {
                 it.copy(error = "Microphone permission is required to record audio.")
@@ -169,182 +165,104 @@ class AudioRecordViewModel(application: Application) : AndroidViewModel(applicat
             _uiState.update { it.copy(status = RecorderStatus.RECORDING) }
         } else {
             _uiState.update { it.copy(error = "Could not resume recording. Stopping instead.") }
-            stopAsDraft()
+            stopAndSave(openRename = true)
         }
     }
 
-    /** User pressed stop: finalize file and show the save dialog. */
+    /** User pressed Stop: finalize, save permanently, then open the rename screen. */
     fun stopAndShowSave() {
-        if (_uiState.value.status == RecorderStatus.IDLE) return
-        if (_uiState.value.draft != null || _uiState.value.saving) return
-        stopAsDraft()
+        stopAndSave(openRename = true)
     }
 
-    fun discardDraft() {
-        val draft = _uiState.value.draft ?: return
-        if (_uiState.value.saving) return
-        // Application scope so the delete is not cancelled by navigation.
-        appScope.launch {
-            repository.deleteInternalFile(draft.fileUri)
-            _uiState.update { it.copy(draft = null, elapsedMs = 0L) }
-            clock.reset()
-            _events.tryEmit(AudioRecordEvent.DraftDiscarded)
-        }
-    }
-
-    fun saveDraft(title: String) {
-        val draft = _uiState.value.draft ?: return
-        if (_uiState.value.saving) return
-        _uiState.update { it.copy(saving = true, error = null) }
-        // Application scope: navigation can clear this ViewModel before the
-        // Room insert completes, which previously lost the take.
-        appScope.launch {
-            val id = runCatching { repository.save(draft.toRecording(title)) }.getOrNull()
-            if (id == null) {
-                _uiState.update {
-                    it.copy(
-                        saving = false,
-                        error = "Could not save recording. The file was kept; try again."
-                    )
-                }
-                _events.tryEmit(AudioRecordEvent.SaveFailed)
-                return@launch
-            }
-            repository.updateSize(id)
-            _uiState.update { it.copy(draft = null, saving = false) }
-            // Automatic background transcription: the file is finalized
-            // and saved at this point, never while recording.
-            AutoTranscription.enqueue(app, repository, id)
-            _events.tryEmit(AudioRecordEvent.RecordingSaved)
-        }
+    /** Retries a save that failed; the finalized file is still on disk. */
+    fun retrySave() {
+        if (_uiState.value.saving || pendingTake == null) return
+        _uiState.update { it.copy(saving = true, canRetrySave = false, error = null) }
+        persistPendingTake()
     }
 
     /**
-     * Back navigation while recording/paused: stop, finalize and persist with
-     * a default title, then report success so the screen can leave. The save
-     * runs on the application scope so it survives ViewModel teardown.
+     * Finalizes the take and writes it to the library immediately. [openRename]
+     * is true for the Stop button and false when the user is leaving the screen.
+     * The recording is never held back by a filename decision.
      */
-    fun stopAndSaveAndExit() {
+    private fun stopAndSave(openRename: Boolean) {
         val state = _uiState.value
-        if (state.saving) return
-        if (state.status == RecorderStatus.IDLE) {
-            // A draft means the user already stopped and is being asked for a
-            // title; the dialog owns the exit decision (save or discard).
-            if (state.draft == null) _events.tryEmit(AudioRecordEvent.RecordingSaved)
-            return
-        }
-        if (!stopRecordingInternal()) return
+        if (state.status == RecorderStatus.IDLE || state.saving) return
         val elapsed = clock.elapsedMs()
-        val file = lastStoppedFile
+        if (!stopRecordingInternal()) return
+        val file = lastStoppedFile ?: return
         clock.reset()
-        if (file == null) {
-            _uiState.update { it.copy(status = RecorderStatus.IDLE, elapsedMs = 0L) }
-            _events.tryEmit(AudioRecordEvent.SaveFailed)
-            return
+        pendingTake = PendingTake(file, elapsed, openRename)
+        _uiState.update {
+            it.copy(
+                status = RecorderStatus.IDLE,
+                elapsedMs = 0L,
+                saving = true,
+                canRetrySave = false,
+                error = null
+            )
         }
-        _uiState.update { it.copy(status = RecorderStatus.IDLE, elapsedMs = 0L, saving = true) }
+        persistPendingTake()
+    }
+
+    /**
+     * Persists [pendingTake] on the application scope. The file is already in
+     * permanent storage; this creates the library row. A failed insert keeps the
+     * file and exposes a retry, and startup recovery will pick it up later.
+     */
+    private fun persistPendingTake() {
+        val take = pendingTake ?: return
         appScope.launch {
             val id = runCatching {
-                repository.save(
-                    AudioRecordUiState.Draft(
-                        fileUri = file.absolutePath,
-                        durationMs = elapsed,
-                        suggestedTitle = ""
-                    ).toRecording(defaultTitle())
-                )
+                repository.saveFinalizedRecording(take.file, take.durationMs, MediaType.AUDIO)
             }.getOrNull()
             if (id == null) {
-                // Keep the take as a draft so the user can retry the save or
-                // discard it explicitly; never delete the file on failure.
                 _uiState.update {
                     it.copy(
                         saving = false,
-                        draft = AudioRecordUiState.Draft(
-                            fileUri = file.absolutePath,
-                            durationMs = elapsed,
-                            suggestedTitle = defaultTitle()
-                        ),
-                        error = "Could not save recording. The file was kept; try again."
+                        canRetrySave = true,
+                        error = "Could not save the recording to the library. " +
+                            "The audio file was kept; tap Retry save."
                     )
                 }
                 _events.tryEmit(AudioRecordEvent.SaveFailed)
                 return@launch
             }
-            repository.updateSize(id)
-            _uiState.update { it.copy(saving = false) }
-            AutoTranscription.enqueue(app, repository, id)
-            _events.tryEmit(AudioRecordEvent.RecordingSaved)
+            pendingTake = null
+            _uiState.update { it.copy(saving = false, canRetrySave = false, error = null) }
+            // Automatic background transcription starts only now, after the
+            // finalized file has a durable library row. A queueing failure must
+            // never block the rename screen.
+            runCatching { AutoTranscription.enqueue(app, repository, id) }
+            _events.tryEmit(AudioRecordEvent.RecordingSaved(id, take.openRename))
         }
     }
 
     /**
-     * Called when the screen leaves composition or the app goes to background
-     * mid-recording: the file is kept and saved automatically with a default
-     * title so nothing recorded is silently lost.
+     * Back navigation while recording: stop, save with the default timestamp
+     * name and let the screen close. No rename screen is opened because the user
+     * is explicitly leaving.
+     */
+    fun stopAndSaveAndExit() {
+        if (_uiState.value.status == RecorderStatus.IDLE) return
+        stopAndSave(openRename = false)
+    }
+
+    /**
+     * Called when the screen leaves composition: save silently. The save runs on
+     * the application scope so ViewModel teardown cannot cancel it.
      */
     fun finishAndAutoSave() {
         val state = _uiState.value
-        val draft = state.draft
-        if (draft != null) {
-            // A take already stopped and waiting for a title: persist it with
-            // its suggested title rather than leaving an orphan file.
-            if (state.saving) return
-            _uiState.update { it.copy(saving = true) }
-            appScope.launch {
-                val id = runCatching { repository.save(draft.toRecording(draft.suggestedTitle)) }
-                    .getOrNull()
-                if (id == null) {
-                    _uiState.update {
-                        it.copy(
-                            saving = false,
-                            error = "Could not save recording. The file was kept; try again."
-                        )
-                    }
-                    _events.tryEmit(AudioRecordEvent.SaveFailed)
-                    return@launch
-                }
-                repository.updateSize(id)
-                _uiState.update { it.copy(draft = null, saving = false, elapsedMs = 0L) }
-                clock.reset()
-                AutoTranscription.enqueue(app, repository, id)
-            }
+        if (state.saving) return
+        if (state.status != RecorderStatus.IDLE) {
+            stopAndSave(openRename = false)
             return
         }
-        if (state.status == RecorderStatus.IDLE) return
-
-        if (!stopRecordingInternal()) return
-        val elapsed = clock.elapsedMs()
-        val file = lastStoppedFile
-        clock.reset()
-        if (file == null) {
-            _uiState.update { it.copy(status = RecorderStatus.IDLE, elapsedMs = 0L) }
-            return
-        }
-        _uiState.update { it.copy(status = RecorderStatus.IDLE, elapsedMs = 0L, saving = true) }
-        appScope.launch {
-            val id = runCatching {
-                repository.save(
-                    AudioRecordUiState.Draft(
-                        fileUri = file.absolutePath,
-                        durationMs = elapsed,
-                        suggestedTitle = ""
-                    ).toRecording(defaultTitle())
-                )
-            }.getOrNull()
-            if (id == null) {
-                // Keep the file and surface the failure; never delete it here.
-                _uiState.update {
-                    it.copy(
-                        saving = false,
-                        error = "Could not save recording. The file was kept; try again."
-                    )
-                }
-                _events.tryEmit(AudioRecordEvent.SaveFailed)
-                return@launch
-            }
-            repository.updateSize(id)
-            _uiState.update { it.copy(saving = false) }
-            AutoTranscription.enqueue(app, repository, id)
+        if (pendingTake != null) {
+            _uiState.update { it.copy(saving = true, canRetrySave = false) }
+            persistPendingTake()
         }
     }
 
@@ -361,7 +279,15 @@ class AudioRecordViewModel(application: Application) : AndroidViewModel(applicat
 
     // ----------------------------------------------------------- internals
 
+    /** A finalized take waiting to be written to the library. */
+    private data class PendingTake(
+        val file: java.io.File,
+        val durationMs: Long,
+        val openRename: Boolean
+    )
+
     private var lastStoppedFile: java.io.File? = null
+    private var pendingTake: PendingTake? = null
 
     /** Stops the recorder once; returns false if there was nothing to stop. */
     private fun stopRecordingInternal(): Boolean {
@@ -410,42 +336,6 @@ class AudioRecordViewModel(application: Application) : AndroidViewModel(applicat
             }
         )
     }
-
-    private fun stopAsDraft() {
-        if (_uiState.value.status == RecorderStatus.IDLE) return
-        val elapsed = clock.elapsedMs()
-        if (!stopRecordingInternal()) return
-        val file = lastStoppedFile
-        clock.reset()
-        if (file == null) return
-        _uiState.update {
-            it.copy(
-                status = RecorderStatus.IDLE,
-                draft = AudioRecordUiState.Draft(
-                    fileUri = file.absolutePath,
-                    durationMs = elapsed,
-                    suggestedTitle = defaultTitle()
-                ),
-                audioLevel = 0
-            )
-        }
-    }
-
-    private fun defaultTitle() = "Meeting ${Formats.formatDate(System.currentTimeMillis())}"
-
-    private fun AudioRecordUiState.Draft.toRecording(title: String) =
-        Recording(
-            id = 0L,
-            title = title,
-            createdAt = System.currentTimeMillis(),
-            durationMs = durationMs,
-            mediaType = MediaType.AUDIO,
-            source = RecordingSource.RECORDED,
-            storageKind = StorageKind.INTERNAL_FILE,
-            fileUri = fileUri,
-            mimeType = "audio/mp4",
-            sizeBytes = 0L
-        )
 
     private fun startTicker() {
         tickerJob = viewModelScope.launch {

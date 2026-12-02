@@ -56,7 +56,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.prakash.pmeeting.permissions.Permissions
 import com.prakash.pmeeting.recording.RecorderStatus
-import com.prakash.pmeeting.ui.components.TitleEditorDialog
 import com.prakash.pmeeting.ui.theme.PausedAmber
 import com.prakash.pmeeting.ui.theme.RecordingRed
 import com.prakash.pmeeting.util.Formats
@@ -71,6 +70,7 @@ private const val WAVE_WINDOW_MS = 5_000L
 @Composable
 fun AudioRecordScreen(
     onDone: () -> Unit,
+    onSaved: (Long) -> Unit,
     viewModel: AudioRecordViewModel = viewModel()
 ) {
     val context = LocalContext.current
@@ -89,21 +89,23 @@ fun AudioRecordScreen(
     }
 
     // Leaving the screen mid-recording keeps the take: it is stopped and saved
-    // with a default title. Locking the device does NOT leave the screen, so a
-    // take keeps running behind the lock screen (the foreground service keeps
-    // the microphone session valid).
+    // with the default timestamp name. Locking the device does NOT leave the
+    // screen, so a take keeps running behind the lock screen (the foreground
+    // service keeps the microphone session valid).
     //
     // Back is routed through the same stop-and-save flow instead of calling
     // onDone() immediately: navigation can clear this screen-scoped ViewModel
     // before an in-flight save completes, which lost the take.
     val requestExit: () -> Unit = {
-        if (!uiState.saving) viewModel.stopAndSaveAndExit()
+        if (!uiState.saving) {
+            if (uiState.status == RecorderStatus.IDLE) onDone()
+            else viewModel.stopAndSaveAndExit()
+        }
     }
 
-    // System back must not bypass the stop-and-save flow either. While a draft
-    // dialog is open the dialog owns back (discard); while saving, back is
-    // swallowed until the save finishes.
-    BackHandler(enabled = !uiState.saving && uiState.draft == null) { requestExit() }
+    // System back must not bypass the stop-and-save flow either. While saving,
+    // back is swallowed until the save finishes.
+    BackHandler(enabled = !uiState.saving) { requestExit() }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -131,9 +133,9 @@ fun AudioRecordScreen(
     LaunchedEffect(Unit) {
         viewModel.events.collect { event ->
             when (event) {
-                AudioRecordEvent.RecordingSaved -> onDone()
+                is AudioRecordEvent.RecordingSaved ->
+                    if (event.openRename) onSaved(event.recordingId) else onDone()
                 AudioRecordEvent.SaveFailed -> Unit
-                AudioRecordEvent.DraftDiscarded -> Unit
             }
         }
     }
@@ -187,7 +189,7 @@ fun AudioRecordScreen(
             when (uiState.status) {
                 RecorderStatus.IDLE -> RecorderButton(
                     active = false,
-                    enabled = uiState.draft == null,
+                    enabled = !uiState.saving && !uiState.canRetrySave,
                     startLabel = "Start recording",
                     onClick = {
                         // Keep Start tappable even without the permission, and
@@ -254,16 +256,13 @@ fun AudioRecordScreen(
                     modifier = Modifier.padding(top = 16.dp)
                 )
             }
-        }
-    }
 
-    uiState.draft?.let { draft ->
-        TitleEditorDialog(
-            dialogTitle = "Save recording",
-            initialValue = draft.suggestedTitle,
-            onDismiss = viewModel::discardDraft,
-            onConfirm = { title -> viewModel.saveDraft(title) }
-        )
+            if (uiState.canRetrySave) {
+                TextButton(onClick = viewModel::retrySave) {
+                    Text("Retry save")
+                }
+            }
+        }
     }
 }
 

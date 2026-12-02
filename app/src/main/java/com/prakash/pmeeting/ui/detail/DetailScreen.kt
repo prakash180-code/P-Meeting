@@ -210,6 +210,8 @@ fun DetailScreen(
                     )
                     onBack()
                 }
+                is DetailEvent.RenameFailed ->
+                    snackbarHostState.showSnackbar(event.message)
                 is DetailEvent.TranscriptionFailed ->
                     snackbarHostState.showSnackbar("Transcription failed: ${event.message}")
                 is DetailEvent.MinutesFailed ->

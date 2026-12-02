@@ -263,7 +263,11 @@ class HomeViewModel(application: Application) : AndroidViewModel(application) {
 
     fun rename(recording: Recording, newTitle: String) {
         viewModelScope.launch {
-            repository.rename(recording.id, newTitle)
+            when (val result = repository.renameRecording(recording.id, newTitle)) {
+                is com.prakash.pmeeting.data.repository.RenameOutcome.Failure ->
+                    _events.tryEmit(HomeEvent.Message(result.message))
+                is com.prakash.pmeeting.data.repository.RenameOutcome.Success -> Unit
+            }
         }
     }
 

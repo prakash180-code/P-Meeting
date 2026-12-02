@@ -57,7 +57,6 @@ import com.prakash.pmeeting.recording.RecorderStatus
 import com.prakash.pmeeting.recording.RecordingForegroundService
 import com.prakash.pmeeting.recording.VideoEvent
 import com.prakash.pmeeting.recording.VideoRecorder
-import com.prakash.pmeeting.ui.components.TitleEditorDialog
 import com.prakash.pmeeting.ui.theme.RecordingRed
 import com.prakash.pmeeting.util.Formats
 
@@ -65,6 +64,7 @@ import com.prakash.pmeeting.util.Formats
 @Composable
 fun VideoRecordScreen(
     onDone: () -> Unit,
+    onSaved: (Long) -> Unit,
     viewModel: VideoRecordViewModel = viewModel()
 ) {
     val context = LocalContext.current
@@ -115,8 +115,7 @@ fun VideoRecordScreen(
     }
     val requestExit: () -> Unit = {
         when {
-            uiState.saving -> Unit // a save is already in flight; onDone follows it
-            uiState.draft != null -> Unit // the save/discard dialog owns exit
+            uiState.saving -> Unit // a save is already in flight; it will finish
             uiState.status == RecorderStatus.IDLE -> onDone()
             finishing -> Unit
             else -> {
@@ -127,9 +126,8 @@ fun VideoRecordScreen(
         }
     }
 
-    // Back is ignored while recording (the take must be saved first); when the
-    // save/discard dialog is open the dialog owns back (dismiss = discard).
-    BackHandler(enabled = uiState.status != RecorderStatus.IDLE && uiState.draft == null) {
+    // Back is ignored while a take is being saved; when idle it leaves.
+    BackHandler(enabled = uiState.status != RecorderStatus.IDLE && !uiState.saving) {
         requestExit()
     }
 
@@ -180,9 +178,12 @@ fun VideoRecordScreen(
 
     LaunchedEffect(Unit) {
         viewModel.events.collect { event ->
-            // Only a successful persist ends the screen. On failure the draft
-            // stays put (with the error shown) so the take can be retried.
-            if (event is VideoRecordEvent.RecordingSaved) onDone()
+            // The take is already saved; only navigation is left.
+            when (event) {
+                is VideoRecordEvent.RecordingSaved ->
+                    if (event.openRename) onSaved(event.recordingId) else onDone()
+                VideoRecordEvent.SaveFailed -> Unit
+            }
         }
     }
 
@@ -307,7 +308,8 @@ fun VideoRecordScreen(
                                     )
                                 }
                             },
-                            enabled = uiState.status == RecorderStatus.IDLE,
+                            enabled = uiState.status == RecorderStatus.IDLE &&
+                                !uiState.saving && !uiState.canRetrySave,
                             modifier = Modifier.size(84.dp),
                             colors = androidx.compose.material3.IconButtonDefaults
                                 .filledIconButtonColors(
@@ -374,15 +376,15 @@ fun VideoRecordScreen(
                         .padding(24.dp)
                 )
             }
-        }
-    }
 
-    uiState.draft?.let { draft ->
-        TitleEditorDialog(
-            dialogTitle = "Save recording",
-            initialValue = draft.suggestedTitle,
-            onDismiss = viewModel::discardDraft,
-            onConfirm = { title -> viewModel.saveDraft(title) }
-        )
+            if (uiState.canRetrySave) {
+                TextButton(
+                    onClick = viewModel::retrySave,
+                    modifier = Modifier.align(Alignment.Center)
+                ) {
+                    Text("Retry save", color = Color.White)
+                }
+            }
+        }
     }
 }

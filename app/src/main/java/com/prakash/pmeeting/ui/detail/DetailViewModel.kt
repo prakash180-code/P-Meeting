@@ -184,7 +184,11 @@ class DetailViewModel(
 
     fun rename(newTitle: String) {
         viewModelScope.launch {
-            repository.rename(recordingId, newTitle)
+            when (val result = repository.renameRecording(recordingId, newTitle)) {
+                is com.prakash.pmeeting.data.repository.RenameOutcome.Failure ->
+                    _events.tryEmit(DetailEvent.RenameFailed(result.message))
+                is com.prakash.pmeeting.data.repository.RenameOutcome.Success -> Unit
+            }
         }
     }
 
@@ -331,6 +335,7 @@ sealed interface DetailEvent {
     data object Deleted : DetailEvent
     /** The DB row was removed but the media file could not be deleted. */
     data object DeleteFileCleanupFailed : DetailEvent
+    data class RenameFailed(val message: String) : DetailEvent
     data class TranscriptionFailed(val message: String) : DetailEvent
     data class MinutesFailed(val message: String) : DetailEvent
     data class ActionItemFailed(val message: String) : DetailEvent

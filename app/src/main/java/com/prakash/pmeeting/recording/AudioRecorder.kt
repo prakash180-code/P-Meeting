@@ -3,7 +3,7 @@ package com.prakash.pmeeting.recording
 import android.content.Context
 import android.media.MediaRecorder
 import android.os.Build
-import com.prakash.pmeeting.util.Formats
+import com.prakash.pmeeting.util.RecordingNames
 import java.io.File
 
 /**
@@ -26,7 +26,7 @@ class AudioRecorder(private val context: Context) {
         var file: File? = null
         return try {
             directory.mkdirs()
-            file = File(directory, "PM_AUDIO_${Formats.fileNameTimestamp()}.m4a")
+            file = newOutputFile(directory)
             recorder.setAudioSource(MediaRecorder.AudioSource.MIC)
             recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
             recorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
@@ -105,6 +105,23 @@ class AudioRecorder(private val context: Context) {
     private fun newRecorder(): MediaRecorder =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(context)
         else @Suppress("DEPRECATION") MediaRecorder()
+
+    /**
+     * Default timestamp name (`Recording_20261202_115200.m4a`). A collision can
+     * only happen when two takes start in the same second; add a suffix instead
+     * of overwriting the earlier file.
+     */
+    private fun newOutputFile(directory: File): File {
+        val base = RecordingNames.defaultFileName("m4a")
+        var candidate = File(directory, base)
+        var counter = 1
+        while (candidate.exists()) {
+            val stem = base.substringBeforeLast('.')
+            candidate = File(directory, "$stem ($counter).m4a")
+            counter++
+        }
+        return candidate
+    }
 
     private companion object {
         const val SAMPLE_RATE = 44_100

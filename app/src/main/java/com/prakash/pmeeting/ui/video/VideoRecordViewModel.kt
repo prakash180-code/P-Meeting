@@ -5,16 +5,12 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.prakash.pmeeting.PMeetingApplication
 import com.prakash.pmeeting.data.model.MediaType
-import com.prakash.pmeeting.data.model.Recording
-import com.prakash.pmeeting.data.model.RecordingSource
-import com.prakash.pmeeting.data.model.StorageKind
 import com.prakash.pmeeting.recording.FinalizedVideo
 import com.prakash.pmeeting.recording.RecorderStatus
 import com.prakash.pmeeting.recording.RecordingFinalizer
 import com.prakash.pmeeting.recording.RecordingForegroundService
 import com.prakash.pmeeting.recording.VideoEvent
 import com.prakash.pmeeting.transcription.AutoTranscription
-import com.prakash.pmeeting.util.Formats
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -26,6 +22,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.io.File
 
 private const val CAMERA_PERMISSION_ERROR = "Camera permission is required to record video."
 
@@ -35,21 +32,18 @@ data class VideoRecordUiState(
     val cameraGranted: Boolean = false,
     val micGranted: Boolean = false,
     val error: String? = null,
-    /** Set after a finalize; the UI then shows the save dialog (or autosaves). */
-    val draft: Draft? = null,
-    /** True while a draft is being persisted; blocks another stop/save. */
-    val saving: Boolean = false
-) {
-    data class Draft(
-        val fileUri: String,
-        val durationMs: Long,
-        val suggestedTitle: String
-    )
-}
+    /** True while a finalized take is being written to the library. */
+    val saving: Boolean = false,
+    /** True when saving failed but the finalized file is still on disk. */
+    val canRetrySave: Boolean = false
+)
 
 sealed interface VideoRecordEvent {
-    data object RecordingSaved : VideoRecordEvent
-    data object DraftDiscarded : VideoRecordEvent
+    /**
+     * A finalized take is safely in the library. [openRename] is false when the
+     * user left the screen; then it should simply close.
+     */
+    data class RecordingSaved(val recordingId: Long, val openRename: Boolean) : VideoRecordEvent
     data object SaveFailed : VideoRecordEvent
 }
 
@@ -67,6 +61,15 @@ class VideoRecordViewModel(application: Application) : AndroidViewModel(applicat
 
     /** When set, the next finalize is saved automatically (app backgrounded). */
     private var autoSaveOnFinalize = false
+
+    /** A finalized take waiting to be written to the library. */
+    private data class PendingTake(
+        val file: File,
+        val durationMs: Long,
+        val openRename: Boolean
+    )
+
+    private var pendingTake: PendingTake? = null
 
     private var tickerJob: Job? = null
 
@@ -125,68 +128,73 @@ class VideoRecordViewModel(application: Application) : AndroidViewModel(applicat
         handleFinalized(result)
     }
 
-    fun discardDraft() {
-        val draft = _uiState.value.draft ?: return
-        if (_uiState.value.saving) return
-        // Use the application scope so the delete completes even if the screen
-        // is torn down right after the user cancels.
-        appScope.launch {
-            if (draft.fileUri.startsWith("content://")) {
-                _uiState.update { it.copy(draft = null) }
-            } else {
-                repository.deleteInternalFile(draft.fileUri)
-                _uiState.update { it.copy(draft = null) }
-            }
-            _events.tryEmit(VideoRecordEvent.DraftDiscarded)
-        }
+    /** Retries a save that failed; the finalized file is still on disk. */
+    fun retrySave() {
+        if (_uiState.value.saving || pendingTake == null) return
+        _uiState.update { it.copy(saving = true, canRetrySave = false, error = null) }
+        persistPendingTake()
     }
 
-    fun saveDraft(title: String) {
-        val draft = _uiState.value.draft ?: return
-        if (_uiState.value.saving) return
-        _uiState.update { it.copy(saving = true, error = null) }
+    /**
+     * Saves a finalized take immediately. The rename screen opens afterwards;
+     * it is never a precondition for keeping the video.
+     */
+    private fun persistTake(file: File, durationMs: Long, openRename: Boolean) {
+        pendingTake = PendingTake(file, durationMs, openRename)
+        _uiState.update {
+            it.copy(
+                status = RecorderStatus.IDLE,
+                saving = true,
+                canRetrySave = false
+            )
+        }
+        persistPendingTake()
+    }
+
+    private fun persistPendingTake() {
+        val take = pendingTake ?: return
         // Application scope: navigation can clear the ViewModel before the
         // Room insert finishes, which previously lost the take.
         appScope.launch {
-            val id = runCatching { repository.save(draft.toRecording(title, MediaType.VIDEO, "video/mp4")) }
-                .getOrNull()
+            val id = runCatching {
+                repository.saveFinalizedRecording(take.file, take.durationMs, MediaType.VIDEO)
+            }.getOrNull()
             if (id == null) {
                 _uiState.update {
                     it.copy(
                         saving = false,
-                        error = "Could not save recording. The file was kept; try again."
+                        canRetrySave = true,
+                        error = "Could not save the video to the library. " +
+                            "The file was kept; tap Retry save."
                     )
                 }
                 _events.tryEmit(VideoRecordEvent.SaveFailed)
                 return@launch
             }
-            repository.updateSize(id)
-            _uiState.update { it.copy(draft = null, saving = false) }
-            // The video is finalized and saved; queue background transcription.
-            AutoTranscription.enqueue(app, repository, id)
-            _events.tryEmit(VideoRecordEvent.RecordingSaved)
+            pendingTake = null
+            _uiState.update { it.copy(saving = false, canRetrySave = false, error = null) }
+            // Transcription starts only after the video is durably saved; a
+            // queueing failure must not block the rename screen.
+            runCatching { AutoTranscription.enqueue(app, repository, id) }
+            _events.tryEmit(VideoRecordEvent.RecordingSaved(id, take.openRename))
         }
     }
 
     /**
      * Called when the app is backgrounded or the screen leaves composition.
-     * If a take already finalized into a draft, it is persisted immediately
-     * with its suggested title (guarded so repeated callbacks cannot create a
-     * duplicate). If a recording is still active, the next finalize is saved
-     * automatically.
+     * A finalized-but-unsaved take is persisted now; an active recording is
+     * marked so its finalize saves without opening the rename screen.
      */
     fun markAutoSavePending() {
         val state = _uiState.value
         if (state.saving) return
-        val draft = state.draft
-        if (draft != null) {
-            // Finalized but not yet saved: persist now so a background/dispose
-            // cannot orphan the file. saveDraft is idempotent while saving.
-            saveDraft(draft.suggestedTitle)
-            return
-        }
         if (state.status != RecorderStatus.IDLE) {
             autoSaveOnFinalize = true
+            return
+        }
+        if (pendingTake != null) {
+            _uiState.update { it.copy(saving = true, canRetrySave = false) }
+            persistPendingTake()
         }
     }
 
@@ -196,6 +204,10 @@ class VideoRecordViewModel(application: Application) : AndroidViewModel(applicat
 
     private fun handleFinalized(result: FinalizedVideo) {
         RecordingForegroundService.stop(app)
+        // A duplicate finalize (late callback, retry) must never overwrite a
+        // take that is already saved or being saved. The extra file, if any,
+        // is left on disk for startup recovery.
+        if (_uiState.value.saving || pendingTake != null) return
         val autoSave = autoSaveOnFinalize
         autoSaveOnFinalize = false
         val file = result.file
@@ -204,8 +216,8 @@ class VideoRecordViewModel(application: Application) : AndroidViewModel(applicat
             lengthBytes = file.length(),
             errorMessage = null
         )
-        // A CameraX error can still leave a non-empty file. Keep it as a
-        // retryable draft instead of dropping a take the user can save.
+        // A CameraX error can still leave a non-empty file. Keep it and save it
+        // instead of dropping a take the user can play.
         val recoveredFromError = result.errorMessage != null && fileIsUsable
         if (result.errorMessage != null && !recoveredFromError) {
             _uiState.update {
@@ -217,7 +229,7 @@ class VideoRecordViewModel(application: Application) : AndroidViewModel(applicat
             }
             return
         }
-        if (!fileIsUsable) {
+        if (!fileIsUsable || file == null) {
             _uiState.update {
                 it.copy(
                     status = RecorderStatus.IDLE,
@@ -228,49 +240,23 @@ class VideoRecordViewModel(application: Application) : AndroidViewModel(applicat
             }
             return
         }
-        // A second finalize while a draft is pending: the recorder must never
-        // produce one, but guard against an orphan file if it ever does.
-        val previous = _uiState.value.draft
-        if (previous != null) {
-            appScope.launch { repository.deleteInternalFile(previous.fileUri) }
+        if (recoveredFromError) {
+            _uiState.update {
+                it.copy(
+                    error = "The recorder reported an error but produced a usable file. " +
+                        "It was saved; review it in the library."
+                )
+            }
         }
-        val draft = VideoRecordUiState.Draft(
-            fileUri = file.absolutePath,
+        // A second finalize must never create a second library entry; the
+        // pending take (if any) is reused and the repository insert is keyed by
+        // the file path.
+        persistTake(
+            file = file,
             durationMs = result.durationMs,
-            suggestedTitle = "Meeting ${Formats.formatDate(System.currentTimeMillis())}"
+            openRename = !autoSave
         )
-        _uiState.update {
-            it.copy(
-                status = RecorderStatus.IDLE,
-                draft = draft,
-                saving = false,
-                error = if (recoveredFromError) {
-                    "Recording reported an error but produced a usable file. " +
-                        "Review it before saving."
-                } else {
-                    null
-                }
-            )
-        }
-        if (autoSave && !recoveredFromError) {
-            // App was left while recording; keep the take with a default title.
-            saveDraft(draft.suggestedTitle)
-        }
     }
-
-    private fun VideoRecordUiState.Draft.toRecording(title: String, mediaType: MediaType, mimeType: String) =
-        Recording(
-            id = 0L,
-            title = title,
-            createdAt = System.currentTimeMillis(),
-            durationMs = durationMs,
-            mediaType = mediaType,
-            source = RecordingSource.RECORDED,
-            storageKind = StorageKind.INTERNAL_FILE,
-            fileUri = fileUri,
-            mimeType = mimeType,
-            sizeBytes = 0L
-        )
 
     /**
      * Safety net: the screen's dispose already stops and auto-saves an active

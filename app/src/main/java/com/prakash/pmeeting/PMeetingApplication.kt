@@ -32,10 +32,25 @@ class PMeetingApplication : Application() {
         container = AppContainer(this, applicationScope)
         TranscriptionNotifications.ensureChannel(this)
 
-        // Resume jobs that were queued/interrupted when the process died, and
-        // jobs that were waiting for a model that is now installed. Unique work
-        // keeps this idempotent even if WorkManager already re-scheduled them.
+        // Startup recovery, then transcription and waveform preparation:
+        // 1. Restore recordings whose file was finalized but whose database row
+        //    was lost (for example a crash between Stop and the insert).
+        // 2. Queue automatic transcription for those recovered takes.
+        // 3. Resume jobs interrupted by process death.
+        // 4. Precompute waveforms (after recovery so new rows get one too).
         applicationScope.launch {
+            val recovered = runCatching {
+                container.recordingRepository.recoverOrphanedRecordings()
+            }.getOrDefault(emptyList())
+            recovered.forEach { id ->
+                runCatching {
+                    AutoTranscription.enqueue(
+                        context = this@PMeetingApplication,
+                        repository = container.recordingRepository,
+                        recordingId = id
+                    )
+                }
+            }
             runCatching {
                 AutoTranscription.recover(
                     context = this@PMeetingApplication,
@@ -43,11 +58,6 @@ class PMeetingApplication : Application() {
                     modelReady = container.modelManager.hasAnyModelFile()
                 )
             }
-        }
-
-        // Precompute + cache waveforms for all audio (including files imported
-        // before the waveform feature existed) so they display without re-import.
-        applicationScope.launch {
             runCatching {
                 WaveformBackfill.run(
                     context = this@PMeetingApplication,
