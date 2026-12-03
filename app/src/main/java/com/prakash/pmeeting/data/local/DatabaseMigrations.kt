@@ -74,6 +74,31 @@ val MIGRATION_1_4 = object : Migration(1, 4) {
  * table. Existing recording rows are preserved and default to not archived
  * (0), so they stay visible in the active library.
  */
+/**
+ * Upgrades schema v5 to v6 by adding the word-level timestamp table used by
+ * karaoke playback. Existing transcripts and segments are preserved; they
+ * simply have no word rows until the user generates word timings.
+ */
+val MIGRATION_5_6 = object : Migration(5, 6) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `transcription_words` (" +
+                "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`segmentId` INTEGER NOT NULL, " +
+                "`startMs` INTEGER NOT NULL, " +
+                "`endMs` INTEGER NOT NULL, " +
+                "`text` TEXT NOT NULL, " +
+                "`ordinal` INTEGER NOT NULL, " +
+                "FOREIGN KEY(`segmentId`) REFERENCES `transcription_segments`(`id`) " +
+                "ON UPDATE NO ACTION ON DELETE CASCADE )"
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_transcription_words_segmentId` " +
+                "ON `transcription_words` (`segmentId`)"
+        )
+    }
+}
+
 val MIGRATION_4_5 = object : Migration(4, 5) {
     override fun migrate(db: SupportSQLiteDatabase) {
         // Add the archived column only if it does not already exist, so the

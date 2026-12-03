@@ -9,15 +9,17 @@ import androidx.room.RoomDatabase
         TranscriptionEntity::class,
         MinutesEntity::class,
         ActionItemEntity::class,
-        TranscriptionSegmentEntity::class
+        TranscriptionSegmentEntity::class,
+        TranscriptionWordEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class PMeetingDatabase : RoomDatabase() {
     abstract fun recordingDao(): RecordingDao
     abstract fun transcriptionDao(): TranscriptionDao
     abstract fun transcriptionSegmentDao(): TranscriptionSegmentDao
+    abstract fun transcriptionWordDao(): TranscriptionWordDao
     abstract fun minutesDao(): MinutesDao
     abstract fun actionItemDao(): ActionItemDao
 

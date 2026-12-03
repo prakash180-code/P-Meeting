@@ -7,11 +7,13 @@ import com.prakash.pmeeting.actionitem.ActionItemServiceStub
 import com.prakash.pmeeting.data.local.ActionItemDao
 import com.prakash.pmeeting.data.local.MIGRATION_1_4
 import com.prakash.pmeeting.data.local.MIGRATION_4_5
+import com.prakash.pmeeting.data.local.MIGRATION_5_6
 import com.prakash.pmeeting.data.local.MinutesDao
 import com.prakash.pmeeting.data.local.PMeetingDatabase
 import com.prakash.pmeeting.data.local.RecordingDao
 import com.prakash.pmeeting.data.local.TranscriptionDao
 import com.prakash.pmeeting.data.local.TranscriptionSegmentDao
+import com.prakash.pmeeting.data.local.TranscriptionWordDao
 import com.prakash.pmeeting.data.repository.RecordingRepository
 import com.prakash.pmeeting.minutes.MinutesService
 import com.prakash.pmeeting.minutes.MinutesServiceImpl
@@ -35,12 +37,13 @@ class AppContainer(
 
     private val database: PMeetingDatabase =
         Room.databaseBuilder(application, PMeetingDatabase::class.java, PMeetingDatabase.DATABASE_NAME)
-            .addMigrations(MIGRATION_1_4, MIGRATION_4_5)
+            .addMigrations(MIGRATION_1_4, MIGRATION_4_5, MIGRATION_5_6)
             .build()
 
     private val recordingDao: RecordingDao = database.recordingDao()
     private val transcriptionDao: TranscriptionDao = database.transcriptionDao()
     private val transcriptionSegmentDao: TranscriptionSegmentDao = database.transcriptionSegmentDao()
+    private val transcriptionWordDao: TranscriptionWordDao = database.transcriptionWordDao()
     private val minutesDao: MinutesDao = database.minutesDao()
     private val actionItemDao: ActionItemDao = database.actionItemDao()
 
@@ -50,6 +53,7 @@ class AppContainer(
             recordingDao,
             transcriptionDao,
             transcriptionSegmentDao,
+            transcriptionWordDao,
             minutesDao,
             actionItemDao,
             application.applicationContext

@@ -5,6 +5,7 @@ import androidx.core.net.toUri
 import com.prakash.pmeeting.data.model.Transcription
 import com.prakash.pmeeting.data.model.TranscriptionSegment
 import com.prakash.pmeeting.data.model.TranscriptionStatus
+import com.prakash.pmeeting.data.model.TranscriptionWord
 import com.prakash.pmeeting.data.repository.RecordingRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -93,7 +94,10 @@ class TranscriptionServiceImpl(
         }
 
         try {
-            if (!whisperEngine.isModelLoaded()) {
+            // Reload when no model is loaded, or when the loaded context was
+            // created without DTW word timestamps (for example by model
+            // validation). Models without known alignment heads stay loaded.
+            if (!whisperEngine.isModelLoaded() || needsWordTimestampReload()) {
                 val modelFile = findLoadableModelFile()
                 if (modelFile == null) {
                     // Not an error the user can retry immediately: it needs a
@@ -108,7 +112,7 @@ class TranscriptionServiceImpl(
                     }
                 }
 
-                if (!whisperEngine.loadModel(modelFile)) {
+                if (!whisperEngine.loadModel(modelFile, enableWordTimestamps = true)) {
                     return writeIfCurrent(recordingId, token) {
                         repository.upsertTranscriptionWithSegments(
                             recordingId = recordingId,
@@ -182,6 +186,266 @@ class TranscriptionServiceImpl(
         }
     }
 
+    override suspend fun generateWordTimings(
+        recordingId: Long,
+        language: TranscriptionLanguage
+    ): WordAlignmentResult = transcriptionMutex.withLock {
+        generateWordTimingsInternal(recordingId, language)
+    }
+
+    /**
+     * Re-runs whisper.cpp with DTW only to obtain word timings, then attaches
+     * them to the existing segments. The stored text, timestamps and edits are
+     * never replaced; segments whose text no longer matches the audio are left
+     * without word rows and fall back to sentence-level highlighting.
+     */
+    private suspend fun generateWordTimingsInternal(
+        recordingId: Long,
+        language: TranscriptionLanguage
+    ): WordAlignmentResult {
+        val existing = repository.getTranscription(recordingId)
+            ?: return WordAlignmentResult(false, "There is no transcript to align.")
+        if (existing.segments.isEmpty()) {
+            return WordAlignmentResult(false, "This transcript has no segments to align.")
+        }
+        val recording = repository.getRecording(recordingId)
+            ?: return WordAlignmentResult(false, "Recording not found.")
+
+        val prepared = prepareAudioFile(recording.fileUri)
+            ?: return WordAlignmentResult(false, "Recording file not found on device.")
+
+        try {
+            val modelFile = findLoadableModelFile()
+                ?: return WordAlignmentResult(
+                    false,
+                    "No Whisper model is installed. Download one in Settings first."
+                )
+            if (!whisperEngine.supportsWordTimestamps(modelFile)) {
+                return WordAlignmentResult(
+                    false,
+                    "The installed Whisper model does not provide word-level alignment."
+                )
+            }
+            if (!whisperEngine.loadModel(modelFile, enableWordTimestamps = true)) {
+                return WordAlignmentResult(
+                    false,
+                    "Failed to load Whisper model: ${modelFile.name}"
+                )
+            }
+
+            val generated = withContext(Dispatchers.IO) {
+                transcribeForAlignment(
+                    file = prepared.file,
+                    durationMs = recording.durationMs,
+                    language = language.langCode,
+                    recordingId = recordingId
+                )
+            }
+            whisperEngine.release()
+
+            if (generated == null) {
+                return WordAlignmentResult(
+                    false,
+                    "The transcription engine returned no results."
+                )
+            }
+            val generatedSegments = deduplicateSegments(generated)
+            if (generatedSegments.none { it.words.isNotEmpty() }) {
+                return WordAlignmentResult(
+                    false,
+                    "Whisper did not produce word-level timings for this audio."
+                )
+            }
+
+            val aligned = alignWordsToExistingSegments(existing.segments, generatedSegments)
+            if (aligned.isEmpty()) {
+                return WordAlignmentResult(
+                    false,
+                    "The transcript text could not be matched to the audio. " +
+                        "The existing transcript was left unchanged.",
+                    alignedSegments = 0,
+                    totalSegments = existing.segments.size
+                )
+            }
+
+            repository.replaceTranscriptionWords(recordingId, aligned)
+            return WordAlignmentResult(
+                success = true,
+                message = "Word timings generated for ${aligned.size} of " +
+                    "${existing.segments.size} sentences.",
+                alignedSegments = aligned.size,
+                totalSegments = existing.segments.size
+            )
+        } finally {
+            if (prepared.temporary) prepared.file.delete()
+            TranscriptionProgress.clear(recordingId)
+        }
+    }
+
+    /**
+     * Transcribes the audio in bounded, overlapping slices for alignment.
+     *
+     * A one-hour 16 kHz mono recording is roughly 230 MB as floats. Alignment
+     * only needs the words, so each slice is decoded, transcribed and released
+     * before the next one starts. The overlap keeps sentences that straddle a
+     * slice boundary intact; duplicate words from the overlap are removed when
+     * the words are matched to the existing segments.
+     */
+    private suspend fun transcribeForAlignment(
+        file: File,
+        durationMs: Long,
+        language: String?,
+        recordingId: Long
+    ): List<TranscriptionSegment>? {
+        val chunkMs = 60_000L
+        val overlapMs = 5_000L
+        val stride = chunkMs - overlapMs
+        val totalMs = durationMs.takeIf { it > 0L }
+        val collected = mutableListOf<TranscriptionSegment>()
+        var offset = 0L
+        var decodedAny = false
+
+        while (true) {
+            if (totalMs != null && offset >= totalMs) break
+            val endMs = if (totalMs != null) {
+                minOf(offset + chunkMs, totalMs)
+            } else {
+                offset + chunkMs
+            }
+
+            val chunk = audioDecoder.decodeToFloatMonoRange(
+                audioFile = file,
+                targetSampleRate = 16000,
+                startMs = offset,
+                endMs = endMs
+            )
+            if (chunk.samples.isEmpty()) break
+            decodedAny = true
+
+            val baseMs = chunk.startMs
+            val basePercent = if (totalMs != null) ((offset * 100) / totalMs).toInt() else 0
+            val spanPercent = if (totalMs != null) {
+                (((endMs - offset) * 100) / totalMs).toInt().coerceAtLeast(1)
+            } else {
+                1
+            }
+
+            val segments = whisperEngine.transcribeFloat(
+                chunk.samples,
+                language = language,
+                progress = object : WhisperEngine.WhisperProgress {
+                    override fun onProgress(percent: Int) {
+                        TranscriptionProgress.set(
+                            recordingId,
+                            (basePercent + percent * spanPercent / 100).coerceIn(0, 99)
+                        )
+                    }
+                }
+            ) ?: return null
+
+            segments.forEach { segment ->
+                collected.add(
+                    segment.copy(
+                        startMs = segment.startMs + baseMs,
+                        endMs = segment.endMs + baseMs,
+                        words = segment.words.map { word ->
+                            word.copy(
+                                startMs = word.startMs + baseMs,
+                                endMs = word.endMs + baseMs
+                            )
+                        }
+                    )
+                )
+            }
+
+            if (totalMs != null) {
+                if (endMs >= totalMs) break
+            } else if (chunk.samples.size < 16000 * 2) {
+                // No duration metadata: stop after a short final slice.
+                break
+            }
+            offset += stride
+        }
+
+        TranscriptionProgress.set(recordingId, 100)
+        return if (decodedAny) collected else null
+    }
+
+    /**
+     * Attaches generated word timings to the existing segments.
+     *
+     * Words are selected by real time overlap rather than by comparing whole
+     * generated sentences, so a sentence split across two alignment slices is
+     * still covered. A segment only receives words when the resulting text
+     * matches the stored text (ignoring case and punctuation), which keeps
+     * user edits from being replaced by fresh whisper output.
+     */
+    private fun alignWordsToExistingSegments(
+        existing: List<TranscriptionSegment>,
+        generated: List<TranscriptionSegment>
+    ): Map<Int, List<TranscriptionWord>> {
+        val generatedWords = deduplicateWords(generated.flatMap { it.words })
+        if (generatedWords.isEmpty()) return emptyMap()
+
+        val result = mutableMapOf<Int, List<TranscriptionWord>>()
+
+        existing.forEachIndexed { index, segment ->
+            val words = generatedWords.filter { word ->
+                val overlap = minOf(word.endMs, segment.endMs) -
+                    maxOf(word.startMs, segment.startMs)
+                val duration = (word.endMs - word.startMs).coerceAtLeast(1L)
+                overlap > 0L && overlap * 2 >= duration
+            }
+            if (words.isEmpty()) return@forEachIndexed
+
+            val existingNorm = normalizeForMatch(segment.text)
+            val generatedNorm = normalizeForMatch(words.joinToString(" ") { it.text })
+            if (existingNorm.isEmpty() || existingNorm != generatedNorm) {
+                return@forEachIndexed
+            }
+
+            // Keep the user's original spelling and punctuation when the word
+            // counts line up; otherwise keep whisper's word texts.
+            val displayTokens = segment.text.trim()
+                .split(Regex("\\s+"))
+                .filter { it.isNotEmpty() }
+            val alignedWords = if (displayTokens.size == words.size) {
+                words.mapIndexed { wordIndex, word ->
+                    word.copy(text = displayTokens[wordIndex])
+                }
+            } else {
+                words
+            }
+            result[index] = alignedWords
+        }
+
+        return result
+    }
+
+    /**
+     * Removes words repeated by the overlap between two alignment slices.
+     * Slices are transcribed independently, so the same word can appear twice
+     * with slightly different timestamps at a boundary.
+     */
+    private fun deduplicateWords(words: List<TranscriptionWord>): List<TranscriptionWord> {
+        if (words.isEmpty()) return emptyList()
+        val sorted = words.sortedBy { it.startMs }
+        val result = mutableListOf<TranscriptionWord>()
+        for (word in sorted) {
+            val normalized = normalizeForMatch(word.text)
+            val duplicate = result.takeLast(6).any { previous ->
+                kotlin.math.abs(previous.startMs - word.startMs) <= 200L &&
+                    normalizeForMatch(previous.text) == normalized
+            }
+            if (!duplicate) result.add(word)
+        }
+        return result
+    }
+
+    /** Lowercase alphanumeric comparison, ignoring punctuation and spacing. */
+    private fun normalizeForMatch(text: String): String =
+        text.lowercase().filter { it.isLetterOrDigit() }
+
     override fun observeTranscription(recordingId: Long): Flow<Transcription?> =
         repository.observeTranscription(recordingId)
 
@@ -237,6 +501,17 @@ class TranscriptionServiceImpl(
     }
 
     private data class PreparedAudio(val file: File, val temporary: Boolean)
+
+    /**
+     * True when the model on disk supports DTW alignment but the currently
+     * loaded context was created without it. Reloading is cheap compared with
+     * losing word-level timings for the whole transcript.
+     */
+    private fun needsWordTimestampReload(): Boolean {
+        val modelFile = findLoadableModelFile() ?: return false
+        return whisperEngine.supportsWordTimestamps(modelFile) &&
+            !whisperEngine.isWordTimestampsEnabled()
+    }
 
     private fun findLoadableModelFile(): File? {
         val modelDir = File(context.filesDir, WhisperEngine.MODEL_DIR_NAME)

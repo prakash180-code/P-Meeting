@@ -120,6 +120,7 @@ import com.prakash.pmeeting.ui.components.PrakashWatermark
 import com.prakash.pmeeting.ui.components.TitleEditorDialog
 import com.prakash.pmeeting.ui.components.recordingSubtitle
 import com.prakash.pmeeting.ui.components.RecordingTypeIcon
+import com.prakash.pmeeting.ui.transcript.KaraokeTranscriptPanel
 import com.prakash.pmeeting.util.Formats
 import kotlinx.coroutines.delay
 
@@ -148,8 +149,11 @@ fun DetailScreen(
     val playerState by viewModel.playerState.collectAsStateWithLifecycle()
     val waveform by viewModel.waveform.collectAsStateWithLifecycle()
     val transcription by viewModel.transcription.collectAsStateWithLifecycle()
+    val transcriptSegments = transcription?.segments ?: emptyList()
     val transcribing by viewModel.isTranscribing.collectAsStateWithLifecycle()
     val isGeneratingMinutes by viewModel.isGeneratingMinutes.collectAsStateWithLifecycle()
+    val isAligningWords by viewModel.isAligningWords.collectAsStateWithLifecycle()
+    val wordAlignmentProgress by viewModel.wordAlignmentProgress.collectAsStateWithLifecycle()
     val minutes by viewModel.minutes.collectAsStateWithLifecycle()
     val actionItems by viewModel.actionItems.collectAsStateWithLifecycle()
     val transcriptionLanguage by viewModel.transcriptionLanguage.collectAsStateWithLifecycle()
@@ -218,6 +222,10 @@ fun DetailScreen(
                     snackbarHostState.showSnackbar("Could not generate minutes: ${event.message}")
                 is DetailEvent.ActionItemFailed ->
                     snackbarHostState.showSnackbar("Action item change failed: ${event.message}")
+                is DetailEvent.WordTimingsGenerated ->
+                    snackbarHostState.showSnackbar(event.message)
+                is DetailEvent.WordTimingsFailed ->
+                    snackbarHostState.showSnackbar(event.message)
             }
         }
     }
@@ -462,6 +470,21 @@ fun DetailScreen(
                 showWatermark = current.mediaType == MediaType.AUDIO
             )
 
+            // Karaoke transcript for audio playback only. Video playback keeps
+            // its existing layout untouched.
+            if (current.mediaType == MediaType.AUDIO &&
+                transcription?.status == TranscriptionStatus.COMPLETED &&
+                transcriptSegments.isNotEmpty()
+            ) {
+                KaraokeTranscriptPanel(
+                    segments = transcriptSegments,
+                    positionMs = playerState.positionMs,
+                    isPlaying = playerState.isPlaying,
+                    onSeek = viewModel::seekTo,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                )
+            }
+
             MetadataList(recording = current, modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp))
 
             if (transcribing) {
@@ -569,6 +592,44 @@ fun DetailScreen(
                                 enabled = !transcribing
                             ) {
                                 Text("Retry transcription")
+                            }
+                        }
+                    }
+                    // Older transcripts have segment timestamps but no word
+                    // rows. Offer a one-off offline alignment that preserves
+                    // the existing text and edits.
+                    if (current.mediaType == MediaType.AUDIO &&
+                        tx.status == TranscriptionStatus.COMPLETED &&
+                        transcriptSegments.isNotEmpty() &&
+                        transcriptSegments.none { it.words.isNotEmpty() }
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(
+                                onClick = { viewModel.generateWordTimings() },
+                                enabled = !isAligningWords && !transcribing
+                            ) {
+                                Text(
+                                    if (isAligningWords) {
+                                        if (wordAlignmentProgress > 0) {
+                                            "Generating word timings… $wordAlignmentProgress%"
+                                        } else {
+                                            "Generating word timings…"
+                                        }
+                                    } else {
+                                        "Generate word timings"
+                                    }
+                                )
+                            }
+                            if (isAligningWords) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier
+                                        .padding(start = 8.dp)
+                                        .size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
                             }
                         }
                     }

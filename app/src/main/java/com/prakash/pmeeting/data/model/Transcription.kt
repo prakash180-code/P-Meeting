@@ -20,11 +20,26 @@ enum class TranscriptionStatus {
     FAILED
 }
 
+/**
+ * One word of a transcript segment with its own start/end time.
+ *
+ * Word timings come from whisper.cpp's DTW token alignment. They are stored
+ * per segment so karaoke-style playback can highlight the exact word being
+ * spoken instead of dividing a sentence's duration evenly.
+ */
+data class TranscriptionWord(
+    val text: String,
+    val startMs: Long,
+    val endMs: Long
+)
+
 /** One timestamped segment of a transcript. */
 data class TranscriptionSegment(
     val startMs: Long,
     val endMs: Long,
-    val text: String
+    val text: String,
+    /** Word-level timings for this segment; empty when alignment is unavailable. */
+    val words: List<TranscriptionWord> = emptyList()
 )
 
 /** A transcription result linked to a recording by id (Phase 2). */

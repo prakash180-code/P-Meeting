@@ -47,10 +47,19 @@ data class PlayerState(
  */
 class MediaPlayback(private val context: Context) {
 
+    private companion object {
+        /** How long the requested seek position is held while MediaPlayer settles. */
+        const val SEEK_GUARD_MS = 400L
+    }
+
     private var player: MediaPlayer? = null
     private var loadedRecording: Recording? = null
     private var videoSurface: Surface? = null
     private var visualizer: Visualizer? = null
+
+    /** Position requested by the latest seek, held briefly while it settles. */
+    private var seekTargetMs = 0L
+    private var seekGuardUntilMs = 0L
     private var visualizerJob: Job? = null
     private val visualizerScope = CoroutineScope(Dispatchers.Default)
 
@@ -185,6 +194,11 @@ class MediaPlayback(private val context: Context) {
         // seekTo is only valid once prepared; guard the invalid state.
         if (!_state.value.isPrepared) return
         runCatching { current.seekTo(positionMs.toInt()) }
+        // MediaPlayer seeks asynchronously. Keep the UI at the requested
+        // position for a short window so the next position poll cannot briefly
+        // snap karaoke highlighting back to the old spot.
+        seekTargetMs = positionMs
+        seekGuardUntilMs = android.os.SystemClock.elapsedRealtime() + SEEK_GUARD_MS
         _state.update { it.copy(positionMs = positionMs) }
     }
 
@@ -199,6 +213,15 @@ class MediaPlayback(private val context: Context) {
     fun refreshPosition() {
         val current = player ?: return
         if (!_state.value.isPrepared) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now < seekGuardUntilMs) {
+            // The seek is still settling; keep the requested position so the
+            // karaoke highlight stays exactly where the user dropped it.
+            _state.update {
+                it.copy(positionMs = seekTargetMs, isPlaying = current.isPlaying)
+            }
+            return
+        }
         runCatching {
             _state.update {
                 it.copy(
@@ -215,6 +238,8 @@ class MediaPlayback(private val context: Context) {
         runCatching { player?.release() }
         player = null
         loadedRecording = null
+        seekGuardUntilMs = 0L
+        seekTargetMs = 0L
         _state.value = PlayerState()
     }
 

@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.prakash.pmeeting.PMeetingApplication
+import com.prakash.pmeeting.data.model.MediaType
 import com.prakash.pmeeting.data.model.Recording
 import com.prakash.pmeeting.data.model.Transcription
 import com.prakash.pmeeting.data.model.TranscriptionSegment
@@ -11,12 +12,15 @@ import com.prakash.pmeeting.data.repository.RecordingRepository
 import com.prakash.pmeeting.playback.MediaPlayback
 import com.prakash.pmeeting.playback.PlayerState
 import com.prakash.pmeeting.transcription.AutoTranscription
+import com.prakash.pmeeting.transcription.TranscriptionProgress
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
@@ -58,6 +62,23 @@ class TranscriptViewModel(
 
     private val _events = MutableSharedFlow<TranscriptEvent>(extraBufferCapacity = 8)
     val events = _events.asSharedFlow()
+
+    /** True while the explicit "generate word timings" alignment run is active. */
+    private val _isAligningWords = MutableStateFlow(false)
+    val isAligningWords: StateFlow<Boolean> = _isAligningWords.asStateFlow()
+
+    /** Last alignment outcome, shown as an inline message. */
+    private val _alignmentMessage = MutableStateFlow<String?>(null)
+    val alignmentMessage: StateFlow<String?> = _alignmentMessage.asStateFlow()
+
+    /** Real native progress (0..100) while word alignment runs. */
+    val wordAlignmentProgress: StateFlow<Int> = TranscriptionProgress.progress
+        .map { it[recordingId] ?: 0 }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = 0
+        )
 
     private var pollJob: Job? = null
     private var editSegmentIndex: Int = -1
@@ -105,39 +126,49 @@ class TranscriptViewModel(
             return
         }
         val transcription = transcription.value ?: return
-        val segments = transcription.segments.toMutableList()
-        if (index >= segments.size) {
+        if (index >= transcription.segments.size) {
             cancelEdit()
             return
         }
-        segments[index] = segments[index].copy(text = text)
-        val updatedText = segments.joinToString(" ") { it.text.trim() }.trim()
-
+        // Update only this row. Replacing the whole segment list would delete
+        // and recreate every segment, losing the word timings of sentences the
+        // user did not edit.
         viewModelScope.launch {
-            repository.upsertTranscriptionWithSegments(
-                recordingId = recordingId,
-                status = transcription.status,
-                text = updatedText,
-                segments = segments
-            )
+            repository.updateTranscriptionSegmentText(recordingId, index, text)
         }
         cancelEdit()
     }
 
-    /** Delete a segment. */
+    /** Delete a segment (and its word rows) without touching the rest. */
     fun deleteSegment(index: Int) {
-        val transcription = transcription.value ?: return
-        val segments = transcription.segments.toMutableList()
-        segments.removeAt(index)
-        val updatedText = segments.joinToString(" ") { it.text.trim() }.trim()
-
         viewModelScope.launch {
-            repository.upsertTranscriptionWithSegments(
-                recordingId = recordingId,
-                status = transcription.status,
-                text = updatedText,
-                segments = segments
-            )
+            repository.deleteTranscriptionSegment(recordingId, index)
+        }
+    }
+
+    /**
+     * Generates word-level timings for a transcript created before this
+     * feature existed. The existing text, timestamps and edits are preserved.
+     */
+    fun generateWordTimings() {
+        if (_isAligningWords.value) return
+        // Word-level alignment is an audio-only feature.
+        if (recording.value?.mediaType != MediaType.AUDIO) return
+        _isAligningWords.value = true
+        _alignmentMessage.value = null
+        viewModelScope.launch {
+            try {
+                val result = app.container.transcriptionService.generateWordTimings(
+                    recordingId,
+                    app.container.languageStore.get()
+                )
+                _alignmentMessage.value = result.message
+            } catch (e: Exception) {
+                _alignmentMessage.value =
+                    "Word alignment failed: ${e.message ?: "unknown error"}"
+            } finally {
+                _isAligningWords.value = false
+            }
         }
     }
 
@@ -182,7 +213,7 @@ class TranscriptViewModel(
         pollJob = viewModelScope.launch {
             while (isActive) {
                 playback.refreshPosition()
-                delay(250)
+                delay(100)
             }
         }
     }

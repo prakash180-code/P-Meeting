@@ -18,6 +18,9 @@ import java.nio.ByteBuffer
  */
 class AudioDecoder(@Suppress("UNUSED_PARAMETER") context: Context) {
 
+    /** A decoded slice and the real media time (ms) of its first sample. */
+    data class DecodedChunk(val samples: FloatArray, val startMs: Long)
+
     /**
      * Decodes [audioFile] to mono float samples at [targetSampleRate] Hz.
      * Runs on the calling thread; callers should use withContext(Dispatchers.IO).
@@ -29,17 +32,43 @@ class AudioDecoder(@Suppress("UNUSED_PARAMETER") context: Context) {
      * between concurrent calls.
      */
     @Synchronized
-    fun decodeToFloatMono(audioFile: File, targetSampleRate: Int = 16000): FloatArray {
+    fun decodeToFloatMono(audioFile: File, targetSampleRate: Int = 16000): FloatArray =
+        decodeInternal(audioFile, targetSampleRate, rangeStartMs = null, rangeEndMs = null).samples
+
+    /**
+     * Decodes only the requested time range (plus whatever precedes it up to
+     * the previous sync point). Used by word alignment so a long recording is
+     * processed in bounded slices instead of being held in memory at once.
+     */
+    @Synchronized
+    fun decodeToFloatMonoRange(
+        audioFile: File,
+        targetSampleRate: Int = 16000,
+        startMs: Long,
+        endMs: Long
+    ): DecodedChunk = decodeInternal(audioFile, targetSampleRate, startMs, endMs)
+
+    private fun decodeInternal(
+        audioFile: File,
+        targetSampleRate: Int,
+        rangeStartMs: Long?,
+        rangeEndMs: Long?
+    ): DecodedChunk {
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
         val output = FloatSink()
         try {
             extractor.setDataSource(audioFile.absolutePath)
-            val trackIndex = selectAudioTrack(extractor) ?: return FloatArray(0)
+            val trackIndex = selectAudioTrack(extractor) ?: return DecodedChunk(FloatArray(0), 0L)
             extractor.selectTrack(trackIndex)
 
+            if (rangeStartMs != null && rangeStartMs > 0L) {
+                extractor.seekTo(rangeStartMs * 1000L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            }
+
             val inputFormat = extractor.getTrackFormat(trackIndex)
-            val mime = inputFormat.getString(MediaFormat.KEY_MIME) ?: return FloatArray(0)
+            val mime = inputFormat.getString(MediaFormat.KEY_MIME)
+                ?: return DecodedChunk(FloatArray(0), 0L)
 
             decoder = MediaCodec.createDecoderByType(mime)
             decoder.configure(inputFormat, null, null, 0)
@@ -53,6 +82,8 @@ class AudioDecoder(@Suppress("UNUSED_PARAMETER") context: Context) {
 
             var sawEos = false
             var decoderDone = false
+            var firstPtsUs = -1L
+            val rangeEndUs = rangeEndMs?.times(1000L)
 
             while (!decoderDone) {
                 if (!sawEos) {
@@ -97,20 +128,29 @@ class AudioDecoder(@Suppress("UNUSED_PARAMETER") context: Context) {
                     else -> if (outputIndex >= 0) {
                         val outputBuffer = decoder.getOutputBuffer(outputIndex)
                         if (outputBuffer != null && bufferInfo.size > 0) {
-                            // INFO_OUTPUT_FORMAT_CHANGED is always delivered before
-                            // the first output buffer, but keep a fallback.
-                            val activeResampler = resampler ?: LinearResampler(
-                                inputRate,
-                                targetSampleRate
-                            ).also { resampler = it }
-                            feedBuffer(
-                                buffer = outputBuffer,
-                                info = bufferInfo,
-                                channels = channels,
-                                pcmEncoding = pcmEncoding,
-                                resampler = activeResampler,
-                                sink = { output.add(it) }
-                            )
+                            val ptsUs = bufferInfo.presentationTimeUs
+                            // Stop once the decoder has moved past the requested
+                            // range. One extra second is kept so a buffer that
+                            // straddles the boundary is still included.
+                            if (rangeEndUs != null && ptsUs > rangeEndUs + 1_000_000L) {
+                                decoderDone = true
+                            } else {
+                                if (firstPtsUs < 0L) firstPtsUs = ptsUs
+                                // INFO_OUTPUT_FORMAT_CHANGED is always delivered before
+                                // the first output buffer, but keep a fallback.
+                                val activeResampler = resampler ?: LinearResampler(
+                                    inputRate,
+                                    targetSampleRate
+                                ).also { resampler = it }
+                                feedBuffer(
+                                    buffer = outputBuffer,
+                                    info = bufferInfo,
+                                    channels = channels,
+                                    pcmEncoding = pcmEncoding,
+                                    resampler = activeResampler,
+                                    sink = { output.add(it) }
+                                )
+                            }
                         }
                         decoder.releaseOutputBuffer(outputIndex, false)
                         if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) {
@@ -121,9 +161,16 @@ class AudioDecoder(@Suppress("UNUSED_PARAMETER") context: Context) {
             }
 
             resampler?.flush { output.add(it) }
-            return output.toFloatArray()
+            // The first decoded buffer's presentation time is the real start of
+            // this slice; use it so word/segment offsets stay accurate.
+            val startMs = when {
+                rangeStartMs == null -> 0L
+                firstPtsUs > 0L -> firstPtsUs / 1000L
+                else -> rangeStartMs
+            }
+            return DecodedChunk(output.toFloatArray(), startMs)
         } catch (e: Exception) {
-            return FloatArray(0)
+            return DecodedChunk(FloatArray(0), 0L)
         } finally {
             runCatching { decoder?.stop() }
             decoder?.release()

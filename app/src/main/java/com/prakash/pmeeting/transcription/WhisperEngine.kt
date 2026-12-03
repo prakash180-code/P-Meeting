@@ -17,6 +17,9 @@ class WhisperEngine(private val context: Context) {
     private var nativeCtx: Long = 0L
     private var modelPath: String? = null
 
+    /** whisper.cpp DTW alignment-head preset used by the loaded context (0 = off). */
+    private var dtwPreset: Int = 0
+
     /**
      * Guards the native context. The unit test runner and the UI can trigger
      * overlapping operations (load, transcribe, release), and whisper.cpp's
@@ -36,6 +39,20 @@ class WhisperEngine(private val context: Context) {
         /** Model download URL (must be obtained by the user; not bundled). */
         const val MODEL_DOWNLOAD_URL =
             "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin"
+
+        // Values mirror whisper_alignment_heads_preset in whisper.h.
+        private const val AHEADS_TINY_EN = 3
+        private const val AHEADS_TINY = 4
+        private const val AHEADS_BASE_EN = 5
+        private const val AHEADS_BASE = 6
+        private const val AHEADS_SMALL_EN = 7
+        private const val AHEADS_SMALL = 8
+        private const val AHEADS_MEDIUM_EN = 9
+        private const val AHEADS_MEDIUM = 10
+        private const val AHEADS_LARGE_V1 = 11
+        private const val AHEADS_LARGE_V2 = 12
+        private const val AHEADS_LARGE_V3 = 13
+        private const val AHEADS_LARGE_V3_TURBO = 14
     }
 
     init {
@@ -54,6 +71,15 @@ class WhisperEngine(private val context: Context) {
     /** Returns true if a model has been successfully loaded into the native engine. */
     fun isModelLoaded(): Boolean = synchronized(nativeLock) { nativeCtx != 0L }
 
+    /** True when the loaded context can produce DTW word-level timestamps. */
+    fun isWordTimestampsEnabled(): Boolean = synchronized(nativeLock) {
+        nativeCtx != 0L && dtwPreset > 0
+    }
+
+    /** True when [modelFile] is a model whose DTW alignment heads are known. */
+    fun supportsWordTimestamps(modelFile: File): Boolean =
+        dtwPresetForModel(modelFile) > 0
+
     private fun isLibraryLoaded(): Boolean {
         return try {
             System.loadLibrary("whisper-jni")
@@ -63,19 +89,40 @@ class WhisperEngine(private val context: Context) {
         }
     }
 
-    /** Loads a whisper model from [modelFile]. Returns true on success. */
-    fun loadModel(modelFile: File): Boolean = synchronized(nativeLock) {
-        if (!modelFile.exists()) return false
-        if (nativeCtx != 0L) {
-            nativeFree(nativeCtx)
-            nativeCtx = 0L
+    /**
+     * Loads a whisper model from [modelFile]. Returns true on success.
+     *
+     * @param enableWordTimestamps enables whisper.cpp's DTW alignment heads so
+     *   transcription also produces per-word timings. Model validation can pass
+     *   false to keep loading lean; a later transcription call reloads the model
+     *   with word timestamps when the model supports them.
+     */
+    fun loadModel(modelFile: File, enableWordTimestamps: Boolean = false): Boolean =
+        synchronized(nativeLock) {
+            if (!modelFile.exists()) return false
+            val requestedPreset =
+                if (enableWordTimestamps) dtwPresetForModel(modelFile) else 0
+
+            // Reuse the loaded context only when it is the same file and the
+            // word-timestamp capability matches the request.
+            if (nativeCtx != 0L &&
+                modelPath == modelFile.absolutePath &&
+                dtwPreset == requestedPreset
+            ) {
+                return true
+            }
+
+            if (nativeCtx != 0L) {
+                nativeFree(nativeCtx)
+                nativeCtx = 0L
+            }
+            val ctx = nativeInit(modelFile.absolutePath, requestedPreset)
+            if (ctx == 0L) return false
+            nativeCtx = ctx
+            modelPath = modelFile.absolutePath
+            dtwPreset = requestedPreset
+            true
         }
-        val ctx = nativeInit(modelFile.absolutePath)
-        if (ctx == 0L) return false
-        nativeCtx = ctx
-        modelPath = modelFile.absolutePath
-        true
-    }
 
     /**
      * Transcribes audio samples (16kHz mono, 16-bit PCM) and returns timestamped
@@ -117,6 +164,32 @@ class WhisperEngine(private val context: Context) {
                 nativeCtx = 0L
             }
             modelPath = null
+            dtwPreset = 0
+        }
+    }
+
+    /**
+     * Maps a model file name to whisper.cpp's DTW alignment-head preset.
+     * Returns 0 (DTW off) for models whose alignment heads are not known, so
+     * the engine never produces fabricated word timings.
+     */
+    private fun dtwPresetForModel(modelFile: File): Int {
+        val name = modelFile.name.lowercase()
+        return when {
+            name.contains("tiny.en") -> AHEADS_TINY_EN
+            name.contains("tiny") -> AHEADS_TINY
+            name.contains("base.en") -> AHEADS_BASE_EN
+            name.contains("base") -> AHEADS_BASE
+            name.contains("small.en") -> AHEADS_SMALL_EN
+            name.contains("small") -> AHEADS_SMALL
+            name.contains("medium.en") -> AHEADS_MEDIUM_EN
+            name.contains("medium") -> AHEADS_MEDIUM
+            name.contains("large-v3-turbo") || name.contains("large_v3_turbo") ->
+                AHEADS_LARGE_V3_TURBO
+            name.contains("large-v3") || name.contains("large_v3") -> AHEADS_LARGE_V3
+            name.contains("large-v2") || name.contains("large_v2") -> AHEADS_LARGE_V2
+            name.contains("large") -> AHEADS_LARGE_V1
+            else -> 0
         }
     }
 
@@ -124,7 +197,7 @@ class WhisperEngine(private val context: Context) {
     // JNI declarations
     // ---------------------------------------------------------------------------
 
-    private external fun nativeInit(modelPath: String): Long
+    private external fun nativeInit(modelPath: String, dtwPreset: Int): Long
     private external fun nativeFree(ctxPtr: Long)
 
     /**
@@ -137,7 +210,8 @@ class WhisperEngine(private val context: Context) {
         pcm16: ByteArray,
         sampleRate: Int,
         nThreads: Int,
-        language: String?
+        language: String?,
+        wordTimestamps: Boolean
     ): Array<TranscriptionSegment>?
 
     /** Like [nativeTranscribe] but reports 0..100 progress to [listener]. */
@@ -147,6 +221,7 @@ class WhisperEngine(private val context: Context) {
         sampleRate: Int,
         nThreads: Int,
         language: String?,
+        wordTimestamps: Boolean,
         listener: Any?
     ): Array<TranscriptionSegment>?
 
@@ -173,16 +248,25 @@ class WhisperEngine(private val context: Context) {
     ): List<TranscriptionSegment>? = synchronized(nativeLock) {
         if (nativeCtx == 0L) return null
         val pcm = floatToPcm16(samples)
+        val wordTimestamps = dtwPreset > 0
         val segments = if (progress != null) {
-            nativeTranscribeProgress(nativeCtx, pcm, 16000, nThreads, language, progress)
+            nativeTranscribeProgress(
+                nativeCtx, pcm, 16000, nThreads, language, wordTimestamps, progress
+            )
         } else {
-            nativeTranscribe(nativeCtx, pcm, 16000, nThreads, language)
+            nativeTranscribe(nativeCtx, pcm, 16000, nThreads, language, wordTimestamps)
         } ?: return null
         // whisper.cpp timestamps are centiseconds; expose milliseconds.
         segments.map { segment ->
             segment.copy(
                 startMs = segment.startMs * 10L,
-                endMs = segment.endMs * 10L
+                endMs = segment.endMs * 10L,
+                words = segment.words.map { word ->
+                    word.copy(
+                        startMs = word.startMs * 10L,
+                        endMs = word.endMs * 10L
+                    )
+                }
             )
         }
     }

@@ -20,6 +20,7 @@ import com.prakash.pmeeting.playback.WaveformBackfill
 import com.prakash.pmeeting.playback.WaveformExtractor
 import com.prakash.pmeeting.transcription.AutoTranscription
 import com.prakash.pmeeting.transcription.TranscriptionLanguage
+import com.prakash.pmeeting.transcription.TranscriptionProgress
 import com.prakash.pmeeting.transcription.worker.TranscriptionWorker
 import androidx.core.net.toUri
 import kotlinx.coroutines.Dispatchers
@@ -149,6 +150,19 @@ class DetailViewModel(
     private val _isGeneratingMinutes = MutableStateFlow(false)
     val isGeneratingMinutes: StateFlow<Boolean> = _isGeneratingMinutes.asStateFlow()
 
+    /** True while explicit word-level alignment is running for this recording. */
+    private val _isAligningWords = MutableStateFlow(false)
+    val isAligningWords: StateFlow<Boolean> = _isAligningWords.asStateFlow()
+
+    /** Real native progress (0..100) while word alignment runs. */
+    val wordAlignmentProgress: StateFlow<Int> = TranscriptionProgress.progress
+        .map { it[recordingId] ?: 0 }
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = 0
+        )
+
     private var pollJob: Job? = null
 
     fun playPause() {
@@ -262,6 +276,44 @@ class DetailViewModel(
         _transcriptionLanguage.value = language
     }
 
+    /**
+     * Generates word-level timings for an existing transcript. The transcript
+     * text, timestamps and edits are preserved; if alignment fails, the
+     * sentence-level transcript and playback remain untouched.
+     */
+    fun generateWordTimings() {
+        if (_isAligningWords.value) return
+        // Word-level alignment is an audio-only feature.
+        if (recording.value?.mediaType != MediaType.AUDIO) return
+        val status = transcription.value?.status
+        if (status == TranscriptionStatus.PENDING || status == TranscriptionStatus.PROCESSING) {
+            return
+        }
+        _isAligningWords.value = true
+        viewModelScope.launch {
+            try {
+                val result = (getApplication() as PMeetingApplication)
+                    .container.transcriptionService
+                    .generateWordTimings(recordingId, languageStore.get())
+                _events.tryEmit(
+                    if (result.success) {
+                        DetailEvent.WordTimingsGenerated(result.message)
+                    } else {
+                        DetailEvent.WordTimingsFailed(result.message)
+                    }
+                )
+            } catch (e: Exception) {
+                _events.tryEmit(
+                    DetailEvent.WordTimingsFailed(
+                        "Word alignment failed: ${e.message ?: "unknown error"}"
+                    )
+                )
+            } finally {
+                _isAligningWords.value = false
+            }
+        }
+    }
+
     fun generateMinutes() {
         val m = minutes.value
         if (m?.status == MinutesStatus.PENDING) return
@@ -315,7 +367,9 @@ class DetailViewModel(
         pollJob = viewModelScope.launch {
             while (isActive) {
                 playback.refreshPosition()
-                delay(250)
+                // 100 ms keeps karaoke highlighting close to the real audio
+                // position without running an independent timer.
+                delay(100)
             }
         }
     }
@@ -339,4 +393,6 @@ sealed interface DetailEvent {
     data class TranscriptionFailed(val message: String) : DetailEvent
     data class MinutesFailed(val message: String) : DetailEvent
     data class ActionItemFailed(val message: String) : DetailEvent
+    data class WordTimingsGenerated(val message: String) : DetailEvent
+    data class WordTimingsFailed(val message: String) : DetailEvent
 }

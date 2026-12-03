@@ -59,6 +59,7 @@ import com.prakash.pmeeting.data.model.MediaType
 import com.prakash.pmeeting.data.model.TranscriptionSegment
 import com.prakash.pmeeting.data.model.TranscriptionStatus
 import com.prakash.pmeeting.ui.components.EmptyState
+import com.prakash.pmeeting.ui.transcript.KaraokeSentence
 import com.prakash.pmeeting.util.Formats
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -81,6 +82,9 @@ fun TranscriptScreen(
     val transcription by viewModel.transcription.collectAsStateWithLifecycle()
     val segments by viewModel.segments.collectAsStateWithLifecycle()
     val playerState by viewModel.playerState.collectAsStateWithLifecycle()
+    val isAligningWords by viewModel.isAligningWords.collectAsStateWithLifecycle()
+    val alignmentMessage by viewModel.alignmentMessage.collectAsStateWithLifecycle()
+    val wordAlignmentProgress by viewModel.wordAlignmentProgress.collectAsStateWithLifecycle()
 
     val searchQuery = rememberSaveable { mutableStateOf("") }
     val showEdit = rememberSaveable { mutableStateOf(false) }
@@ -152,6 +156,9 @@ fun TranscriptScreen(
     ) { padding ->
         val currentRecording = recording
         val currentTranscription = transcription
+        // Karaoke word highlighting and alignment are for audio playback only;
+        // video keeps its existing plain transcript rendering.
+        val karaokeEnabled = currentRecording?.mediaType == MediaType.AUDIO
         if (currentRecording == null || currentTranscription == null) {
             Box(modifier = Modifier.fillMaxSize().padding(padding)) {
                 EmptyState(
@@ -261,6 +268,54 @@ fun TranscriptScreen(
                     }
                 }
 
+                if (karaokeEnabled &&
+                    currentTranscription.status == TranscriptionStatus.COMPLETED &&
+                    segments.isNotEmpty() &&
+                    segments.none { it.words.isNotEmpty() }
+                ) {
+                    item(key = "word-timings") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 4.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(
+                                    onClick = { viewModel.generateWordTimings() },
+                                    enabled = !isAligningWords
+                                ) {
+                                    Text(
+                                        if (isAligningWords) {
+                                            if (wordAlignmentProgress > 0) {
+                                                "Generating word timings… $wordAlignmentProgress%"
+                                            } else {
+                                                "Generating word timings…"
+                                            }
+                                        } else {
+                                            "Generate word timings"
+                                        }
+                                    )
+                                }
+                                if (isAligningWords) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier
+                                            .padding(start = 8.dp)
+                                            .size(16.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                }
+                            }
+                            alignmentMessage?.let { message ->
+                                Text(
+                                    text = message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+
                 item(key = "search") {
                     OutlinedTextField(
                         value = searchQuery.value,
@@ -296,9 +351,8 @@ fun TranscriptScreen(
                         items = filteredSegments,
                         key = { index, segment -> "${segment.startMs}:$index" }
                     ) { _, segment ->
-                        val isPlaying = playerState.isPlaying &&
-                            playerState.positionMs >= segment.startMs &&
-                            playerState.positionMs <= segment.endMs
+                        val isActive = playerState.positionMs >= segment.startMs &&
+                            playerState.positionMs < segment.endMs
 
                         Row(
                             modifier = Modifier
@@ -315,13 +369,28 @@ fun TranscriptScreen(
                                 modifier = Modifier.width(48.dp)
                             )
 
-                            // Segment text
-                            Text(
-                                text = segment.text,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = if (isPlaying) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.weight(1f).padding(start = 8.dp)
-                            )
+                            // Segment text. Audio recordings get word-level
+                            // karaoke highlighting; video keeps plain text.
+                            if (karaokeEnabled) {
+                                KaraokeSentence(
+                                    segment = segment,
+                                    positionMs = playerState.positionMs,
+                                    isActive = isActive,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f).padding(start = 8.dp)
+                                )
+                            } else {
+                                Text(
+                                    text = segment.text,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (isActive) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                    modifier = Modifier.weight(1f).padding(start = 8.dp)
+                                )
+                            }
 
                             // Edit button. Resolve the position in the *full*
                             // list so editing still works while search filters.

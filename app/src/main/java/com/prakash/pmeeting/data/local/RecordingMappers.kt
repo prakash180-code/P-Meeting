@@ -8,6 +8,7 @@ import com.prakash.pmeeting.data.model.Recording
 import com.prakash.pmeeting.data.model.Transcription
 import com.prakash.pmeeting.data.model.TranscriptionSegment
 import com.prakash.pmeeting.data.model.TranscriptionStatus
+import com.prakash.pmeeting.data.model.TranscriptionWord
 
 internal fun RecordingEntity.toModel(): Recording = Recording(
     id = id,
@@ -96,10 +97,13 @@ internal fun ActionItem.toEntity(): ActionItemEntity = ActionItemEntity(
     completedAt = completedAt
 )
 
-internal fun TranscriptionSegmentEntity.toModel(): TranscriptionSegment = TranscriptionSegment(
+internal fun TranscriptionSegmentEntity.toModel(
+    words: List<TranscriptionWord> = emptyList()
+): TranscriptionSegment = TranscriptionSegment(
     startMs = startMs,
     endMs = endMs,
-    text = text
+    text = text,
+    words = words
 )
 
 internal fun TranscriptionSegment.toEntity(transcriptionId: Long): TranscriptionSegmentEntity =
@@ -108,4 +112,19 @@ internal fun TranscriptionSegment.toEntity(transcriptionId: Long): Transcription
         startMs = startMs,
         endMs = endMs,
         text = text
+    )
+
+internal fun TranscriptionWordEntity.toModel(): TranscriptionWord = TranscriptionWord(
+    text = text,
+    startMs = startMs,
+    endMs = endMs
+)
+
+internal fun TranscriptionWord.toEntity(segmentId: Long, ordinal: Int): TranscriptionWordEntity =
+    TranscriptionWordEntity(
+        segmentId = segmentId,
+        startMs = startMs,
+        endMs = endMs,
+        text = text,
+        ordinal = ordinal
     )

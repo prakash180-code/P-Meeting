@@ -3,6 +3,7 @@ package com.prakash.pmeeting
 import com.prakash.pmeeting.data.local.ActionItemEntity
 import com.prakash.pmeeting.data.local.MinutesEntity
 import com.prakash.pmeeting.data.local.TranscriptionEntity
+import com.prakash.pmeeting.data.local.TranscriptionSegmentEntity
 import com.prakash.pmeeting.data.local.toEntity
 import com.prakash.pmeeting.data.local.toModel
 import com.prakash.pmeeting.data.model.ActionItem
@@ -11,6 +12,7 @@ import com.prakash.pmeeting.data.model.Minutes
 import com.prakash.pmeeting.data.model.MinutesStatus
 import com.prakash.pmeeting.data.model.Transcription
 import com.prakash.pmeeting.data.model.TranscriptionStatus
+import com.prakash.pmeeting.data.model.TranscriptionWord
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -99,6 +101,38 @@ class TranscriptionTest {
         assertEquals("boom", entity.errorMessage)
 
         assertEquals(model, entity.toModel())
+    }
+
+    @Test
+    fun transcriptionWord_entityModelRoundTrip() {
+        val word = TranscriptionWord("world.", 1250L, 1800L)
+        val entity = word.toEntity(segmentId = 42L, ordinal = 3)
+        assertEquals(42L, entity.segmentId)
+        assertEquals(3, entity.ordinal)
+        assertEquals("world.", entity.text)
+        assertEquals(1250L, entity.startMs)
+        assertEquals(1800L, entity.endMs)
+
+        assertEquals(word, entity.toModel())
+    }
+
+    @Test
+    fun transcriptionSegment_keepsWordTimings() {
+        val segment = TranscriptionSegmentEntity(
+            id = 5L,
+            transcriptionId = 1L,
+            startMs = 100L,
+            endMs = 900L,
+            text = "Hello world."
+        )
+        val words = listOf(
+            TranscriptionWord("Hello", 100L, 400L),
+            TranscriptionWord("world.", 450L, 900L)
+        )
+        val model = segment.toModel(words)
+        assertEquals("Hello world.", model.text)
+        assertEquals(words, model.words)
+        assertEquals(emptyList<TranscriptionWord>(), segment.toModel().words)
     }
 
     @Test

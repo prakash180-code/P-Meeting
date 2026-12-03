@@ -15,6 +15,8 @@ import com.prakash.pmeeting.data.local.RecordingDao
 import com.prakash.pmeeting.data.local.TranscriptionDao
 import com.prakash.pmeeting.data.local.TranscriptionSegmentDao
 import com.prakash.pmeeting.data.local.TranscriptionSegmentEntity
+import com.prakash.pmeeting.data.local.TranscriptionWordDao
+import com.prakash.pmeeting.data.local.TranscriptionWordEntity
 import com.prakash.pmeeting.data.local.toEntity
 import com.prakash.pmeeting.data.local.toModel
 import com.prakash.pmeeting.data.model.ActionItem
@@ -27,11 +29,13 @@ import com.prakash.pmeeting.data.model.RecordingSource
 import com.prakash.pmeeting.data.model.StorageKind
 import com.prakash.pmeeting.data.model.Transcription
 import com.prakash.pmeeting.data.model.TranscriptionSegment
+import com.prakash.pmeeting.data.model.TranscriptionWord
 import com.prakash.pmeeting.util.FileNaming
 import com.prakash.pmeeting.util.Formats
 import com.prakash.pmeeting.util.RecordingNames
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -60,6 +64,7 @@ class RecordingRepository(
     private val dao: RecordingDao,
     private val transcriptionDao: TranscriptionDao,
     private val transcriptionSegmentDao: TranscriptionSegmentDao,
+    private val transcriptionWordDao: TranscriptionWordDao,
     private val minutesDao: MinutesDao,
     private val actionItemDao: ActionItemDao,
     private val context: Context
@@ -100,8 +105,18 @@ class RecordingRepository(
             if (entity == null) {
                 flowOf(null)
             } else {
-                transcriptionSegmentDao.observeByTranscriptionId(entity.id).map { segments ->
-                    entity.toModel().copy(segments = segments.map { it.toModel() })
+                combine(
+                    transcriptionSegmentDao.observeByTranscriptionId(entity.id),
+                    transcriptionWordDao.observeByTranscriptionId(entity.id)
+                ) { segments, words ->
+                    val wordsBySegment = words.groupBy { it.segmentId }
+                    entity.toModel().copy(
+                        segments = segments.map { segment ->
+                            segment.toModel(
+                                words = wordsBySegment[segment.id].orEmpty().map { it.toModel() }
+                            )
+                        }
+                    )
                 }
             }
         }
@@ -509,8 +524,16 @@ class RecordingRepository(
     suspend fun getTranscription(recordingId: Long): com.prakash.pmeeting.data.model.Transcription? =
         withContext(Dispatchers.IO) {
             val entity = transcriptionDao.getByRecordingId(recordingId) ?: return@withContext null
-            val segments = transcriptionSegmentDao.getByTranscriptionId(entity.id).map { it.toModel() }
-            entity.toModel().copy(segments = segments)
+            val segments = transcriptionSegmentDao.getByTranscriptionId(entity.id)
+            val wordsBySegment = transcriptionWordDao.getByTranscriptionId(entity.id)
+                .groupBy { it.segmentId }
+            entity.toModel().copy(
+                segments = segments.map { segment ->
+                    segment.toModel(
+                        words = wordsBySegment[segment.id].orEmpty().map { it.toModel() }
+                    )
+                }
+            )
         }
 
     /** Deletes the transcription for a recording. */
@@ -584,9 +607,11 @@ class RecordingRepository(
             // new segments to store (a completed run). Failed/pending runs keep
             // the previously stored segments intact.
             if (!preserveExisting) {
+                // Deleting segments cascades to their word rows, so a new run
+                // never mixes fresh text with stale word timings.
                 transcriptionSegmentDao.deleteByTranscriptionId(transcriptionId)
                 if (segments.isNotEmpty()) {
-                    transcriptionSegmentDao.insertAll(
+                    val segmentIds = transcriptionSegmentDao.insertAll(
                         segments.map { segment ->
                             TranscriptionSegmentEntity(
                                 transcriptionId = transcriptionId,
@@ -596,6 +621,22 @@ class RecordingRepository(
                             )
                         }
                     )
+                    val words = segments.flatMapIndexed { index, segment ->
+                        val segmentId = segmentIds.getOrNull(index)
+                            ?: return@flatMapIndexed emptyList<TranscriptionWordEntity>()
+                        segment.words.mapIndexed { ordinal, word ->
+                            TranscriptionWordEntity(
+                                segmentId = segmentId,
+                                startMs = word.startMs,
+                                endMs = word.endMs,
+                                text = word.text,
+                                ordinal = ordinal
+                            )
+                        }
+                    }
+                    if (words.isNotEmpty()) {
+                        transcriptionWordDao.insertAll(words)
+                    }
                 }
             }
 
@@ -603,11 +644,96 @@ class RecordingRepository(
         }
     }
 
+    /**
+     * Updates one segment's text in place.
+     *
+     * Only that segment's word rows are removed: the edited sentence falls back
+     * to sentence-level highlighting while every other segment keeps its
+     * word-level timings. The transcription row and all other segments are
+     * preserved.
+     */
+    suspend fun updateTranscriptionSegmentText(
+        recordingId: Long,
+        segmentIndex: Int,
+        newText: String
+    ) = withContext(Dispatchers.IO) {
+        database.withTransaction {
+            val transcription = transcriptionDao.getByRecordingId(recordingId) ?: return@withTransaction
+            val segments = transcriptionSegmentDao.getByTranscriptionId(transcription.id)
+            val segment = segments.getOrNull(segmentIndex) ?: return@withTransaction
+            transcriptionSegmentDao.update(segment.copy(text = newText))
+            transcriptionWordDao.deleteBySegmentId(segment.id)
+            refreshTranscriptionText(transcription, transcription.id)
+        }
+    }
+
+    /** Deletes one segment (and its word rows), preserving the rest of the transcript. */
+    suspend fun deleteTranscriptionSegment(
+        recordingId: Long,
+        segmentIndex: Int
+    ) = withContext(Dispatchers.IO) {
+        database.withTransaction {
+            val transcription = transcriptionDao.getByRecordingId(recordingId) ?: return@withTransaction
+            val segments = transcriptionSegmentDao.getByTranscriptionId(transcription.id)
+            val segment = segments.getOrNull(segmentIndex) ?: return@withTransaction
+            transcriptionSegmentDao.delete(segment)
+            refreshTranscriptionText(transcription, transcription.id)
+        }
+    }
+
+    private suspend fun refreshTranscriptionText(
+        transcription: com.prakash.pmeeting.data.local.TranscriptionEntity,
+        transcriptionId: Long
+    ) {
+        val remaining = transcriptionSegmentDao.getByTranscriptionId(transcriptionId)
+        val text = remaining.joinToString(" ") { it.text.trim() }.trim()
+        transcriptionDao.update(
+            transcription.copy(text = text, updatedAt = System.currentTimeMillis())
+        )
+    }
+
+    /**
+     * Replaces all word rows for a transcript without touching its segments,
+     * text or timestamps. Used when the user explicitly generates word timings
+     * for a transcript created by an older build.
+     */
+    suspend fun replaceTranscriptionWords(
+        recordingId: Long,
+        wordsBySegmentIndex: Map<Int, List<TranscriptionWord>>
+    ) = withContext(Dispatchers.IO) {
+        database.withTransaction {
+            val transcription = transcriptionDao.getByRecordingId(recordingId) ?: return@withTransaction
+            val segments = transcriptionSegmentDao.getByTranscriptionId(transcription.id)
+            transcriptionWordDao.deleteByTranscriptionId(transcription.id)
+            val rows = wordsBySegmentIndex.flatMap { (index, words) ->
+                val segmentId = segments.getOrNull(index)?.id
+                    ?: return@flatMap emptyList<TranscriptionWordEntity>()
+                words.mapIndexed { ordinal, word ->
+                    TranscriptionWordEntity(
+                        segmentId = segmentId,
+                        startMs = word.startMs,
+                        endMs = word.endMs,
+                        text = word.text,
+                        ordinal = ordinal
+                    )
+                }
+            }
+            if (rows.isNotEmpty()) transcriptionWordDao.insertAll(rows)
+        }
+    }
+
     /** Gets the transcription segments for a recording, if any. */
     suspend fun getTranscriptionSegments(recordingId: Long): List<TranscriptionSegment> =
         withContext(Dispatchers.IO) {
             val transcription = transcriptionDao.getByRecordingId(recordingId) ?: return@withContext emptyList()
-            transcriptionSegmentDao.observeByTranscriptionId(transcription.id).first().map { it.toModel() }
+            val segments = transcriptionSegmentDao.getByTranscriptionId(transcription.id)
+            val wordsBySegment = transcriptionWordDao.getByTranscriptionId(transcription.id)
+                .groupBy { it.segmentId }
+            segments.map { segment ->
+                segment.toModel(
+                    words = wordsBySegment[segment.id].orEmpty().map { it.toModel() }
+                )
+            }
         }
 
     // ------------------------------------------------------------------ //

@@ -1,9 +1,11 @@
 package com.prakash.pmeeting.data.local
 
 import androidx.room.Dao
+import androidx.room.Delete
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -16,7 +18,13 @@ interface TranscriptionSegmentDao {
     suspend fun getByTranscriptionId(transcriptionId: Long): List<TranscriptionSegmentEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun insertAll(segments: List<TranscriptionSegmentEntity>)
+    suspend fun insertAll(segments: List<TranscriptionSegmentEntity>): List<Long>
+
+    @Update
+    suspend fun update(segment: TranscriptionSegmentEntity)
+
+    @Delete
+    suspend fun delete(segment: TranscriptionSegmentEntity)
 
     @Query("DELETE FROM transcription_segments WHERE transcriptionId = :transcriptionId")
     suspend fun deleteByTranscriptionId(transcriptionId: Long)
